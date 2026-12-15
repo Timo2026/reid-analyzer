@@ -63,6 +63,18 @@ class BuildQuoteTest(unittest.TestCase):
         self.assertAlmostEqual(totals["total"], totals["subtotal"] + totals["tax"], places=9)
         self.assertEqual(totals["currency"], "CNY")
 
+    def test_non_cny_currency_is_consistent_across_all_rows(self) -> None:
+        quote = _build(currency="USD")
+        self.assertEqual(quote["totals"]["currency"], "USD")
+        material = quote["material"]
+        self.assertEqual(material["currency"], "USD")
+        self.assertIn("USD", material["formula"])
+        self.assertNotIn("CNY", material["formula"])
+        for line in quote["labor"]:
+            self.assertEqual(line["currency"], "USD")
+            self.assertIn("USD", line["formula"])
+            self.assertNotIn("CNY", line["formula"])
+
     def test_reproducible_for_fixed_generated_at(self) -> None:
         again = _build()
         self.assertEqual(json.dumps(self.quote, sort_keys=True), json.dumps(again, sort_keys=True))

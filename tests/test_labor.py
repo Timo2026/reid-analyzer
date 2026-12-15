@@ -31,6 +31,7 @@ class LoadProcessesTest(unittest.TestCase):
         self.assertEqual(laser.unit, "m")
         self.assertAlmostEqual(laser.norm_hours_per_unit, 0.02)
         self.assertAlmostEqual(laser.hourly_rate, 120.0)
+        self.assertEqual(laser.currency, "CNY")
 
     def test_provenance_points_at_config_key(self) -> None:
         from cad_quote.labor import load_processes
@@ -112,6 +113,15 @@ class ComputeLaborCostTest(unittest.TestCase):
             self.assertIn("定额", line["formula"])
             self.assertIn("processes[", line["provenance"])
             json.dumps(line, ensure_ascii=False)
+
+    def test_explicit_currency_flows_into_rows_and_formula(self) -> None:
+        from cad_quote.labor import compute_labor_cost
+
+        lines = compute_labor_cost(self.features, self.processes, currency="USD")
+        for line in lines:
+            self.assertEqual(line["currency"], "USD")
+            self.assertIn("USD", line["formula"])
+            self.assertNotIn("CNY", line["formula"])
 
     def test_total_hours_and_amount_sum(self) -> None:
         from cad_quote.labor import compute_labor_cost

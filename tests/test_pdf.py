@@ -73,6 +73,11 @@ class RenderPdfTest(unittest.TestCase):
         raw = target.read_bytes()
         self.assertGreaterEqual(len(re.findall(rb"/Type\s*/Page[^s]", raw)), 2)
 
+    def test_notes_use_english_translation_instead_of_question_marks(self) -> None:
+        text = self.raw.decode("latin-1")
+        self.assertNotIn("???", text)
+        self.assertIn("Net material area", text)
+
     def test_non_ascii_text_does_not_break_pdf(self) -> None:
         self.assertNotIn(b"\x00", self.raw)
         text = self.raw.decode("latin-1")

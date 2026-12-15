@@ -38,6 +38,12 @@ class LoadMaterialsTest(unittest.TestCase):
         self.assertIn("materials.json", spec.provenance)
         self.assertIn("Q235B-3.0", spec.provenance)
 
+    def test_config_currency_is_read_into_spec(self) -> None:
+        from cad_quote.costing import load_materials
+
+        spec = load_materials(MATERIALS)["Q235B-3.0"]
+        self.assertEqual(spec.currency, "CNY")
+
     def test_unknown_material_raises(self) -> None:
         from cad_quote.costing import ConfigError, load_materials
 
@@ -129,6 +135,16 @@ class ComputeMaterialCostTest(unittest.TestCase):
         self.assertAlmostEqual(line["usage_quantity"], expected_usage, places=9)
         self.assertIn("切割长度", line["formula"])
         self.assertIn("线密度", line["formula"])
+
+    def test_explicit_currency_flows_into_row_and_formula(self) -> None:
+        from cad_quote.costing import compute_material_cost
+
+        line = compute_material_cost(
+            self.features, self.materials["Q235B-3.0"], scrap_rate=0.15, currency="USD"
+        )
+        self.assertEqual(line["currency"], "USD")
+        self.assertIn("USD", line["formula"])
+        self.assertNotIn("CNY", line["formula"])
 
     def test_negative_scrap_rate_is_rejected(self) -> None:
         from cad_quote.costing import compute_material_cost

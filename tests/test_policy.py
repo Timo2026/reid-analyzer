@@ -181,6 +181,22 @@ class PolicyDrivenQuoteTest(unittest.TestCase):
         self.assertEqual(totals["currency"], policy.currency)
         self.assertIn("quote_policy.json#tax_rate", totals["tax_rate_provenance"])
 
+    def test_policy_currency_flows_into_rows_and_formula(self) -> None:
+        from cad_quote.policy import load_policy
+
+        policy_path = _write_json(
+            {"scrap_rate": 0.15, "tax_rate": 0.13, "currency": "USD", "part_count": 1.0}
+        )
+        quote = self._quote(policy=load_policy(policy_path))
+        self.assertEqual(quote["totals"]["currency"], "USD")
+        self.assertEqual(quote["material"]["currency"], "USD")
+        self.assertIn("USD", quote["material"]["formula"])
+        self.assertNotIn("CNY", quote["material"]["formula"])
+        for line in quote["labor"]:
+            self.assertEqual(line["currency"], "USD")
+            self.assertIn("USD", line["formula"])
+            self.assertNotIn("CNY", line["formula"])
+
     def test_explicit_tax_rate_overrides_policy(self) -> None:
         quote = self._quote(tax_rate=0.06)
         self.assertAlmostEqual(quote["totals"]["tax_rate"], 0.06)
@@ -200,6 +216,22 @@ class PolicyDrivenOrchestratorTest(unittest.TestCase):
         # 走阶段编排时也要保留「口径来自配置」的出处，不能退化成「调用方入参」
         self.assertIn("quote_policy.json#scrap_rate", quote["material"]["scrap_rate_provenance"])
         self.assertIn("quote_policy.json#tax_rate", quote["totals"]["tax_rate_provenance"])
+
+    def test_run_batch_non_cny_currency_is_consistent(self) -> None:
+        from cad_quote.orchestrator import run_batch
+
+        result = run_batch(
+            [SAMPLE_PLATE], material_id="Q235B-3.0", currency="USD", generated_at=GENERATED_AT
+        )
+        quote = result["quotes"][0]
+        self.assertEqual(quote["totals"]["currency"], "USD")
+        self.assertEqual(quote["material"]["currency"], "USD")
+        self.assertIn("USD", quote["material"]["formula"])
+        self.assertNotIn("CNY", quote["material"]["formula"])
+        for line in quote["labor"]:
+            self.assertEqual(line["currency"], "USD")
+            self.assertIn("USD", line["formula"])
+            self.assertNotIn("CNY", line["formula"])
 
     def test_run_batch_explicit_overrides_win(self) -> None:
         from cad_quote.orchestrator import run_batch

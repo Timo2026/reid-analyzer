@@ -196,6 +196,28 @@ class ContourNestingTest(unittest.TestCase):
         roles = [entity.contour_role for entity in features.entities]
         self.assertEqual(roles, ["outer", "inner", "outer"])
 
+    def test_circle_inside_hole_is_material_island_not_double_deducted(self) -> None:
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import extract_features
+
+        features = extract_features(
+            read_dxf(
+                _write_dxf(
+                    [
+                        lwpolyline([(0, 0), (100, 0), (100, 100), (0, 100)], closed=True),
+                        lwpolyline([(10, 10), (50, 10), (50, 50), (10, 50)], closed=True),
+                        circle(30, 30, 5),
+                    ]
+                )
+            )
+        )
+        # 奇偶规则：外轮廓 10000 + 内孔内圆（岛）π·5²；内孔 1600
+        island_area = math.pi * 25.0
+        self.assertAlmostEqual(features.closed_area_mm2, 10000.0 + island_area)
+        self.assertAlmostEqual(features.inner_contour_area_mm2, 1600.0)
+        self.assertAlmostEqual(features.hole_area_mm2, 1600.0)
+        self.assertAlmostEqual(features.net_material_area_mm2, 10000.0 + island_area - 1600.0)
+
     def test_side_by_side_contours_are_all_outer(self) -> None:
         from cad_quote.dxf import read_dxf
         from cad_quote.features import extract_features
@@ -261,6 +283,28 @@ class ZeroNetAreaWarningTest(unittest.TestCase):
             any("净材料面积" in warning for warning in features.warnings),
             features.warnings,
         )
+
+    def test_zero_net_warning_distinguishes_profile_from_plate(self) -> None:
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import extract_features
+
+        features = extract_features(
+            read_dxf(
+                _write_dxf(
+                    [
+                        line(0, 0, 100, 0),
+                        line(100, 0, 100, 100),
+                        line(100, 100, 0, 100),
+                        line(0, 100, 0, 0),
+                        circle(30, 30, 5),
+                    ]
+                )
+            )
+        )
+        joined = " ".join(features.warnings)
+        # 板材按净面积计，型材按切割长度计：告警需同时交代，避免型材被误称「材料成本按 0 计」
+        self.assertIn("型材", joined)
+        self.assertIn("净面积", joined)
 
     def test_hole_bigger_than_contour_warns(self) -> None:
         from cad_quote.dxf import read_dxf
