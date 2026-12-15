@@ -1,0 +1,93 @@
+"""S3-红：命令行入口契约（cad_quote.cli）。"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SAMPLE_PLATE = REPO_ROOT / "examples" / "sample_plate.dxf"
+SAMPLE_BRACKET = REPO_ROOT / "examples" / "sample_bracket.dxf"
+
+
+class QuoteCommandTest(unittest.TestCase):
+    def setUp(self) -> None:
+        from cad_quote.cli import main
+
+        self.main = main
+        self.out = Path(tempfile.mkdtemp())
+
+    def test_single_file_produces_three_artifacts(self) -> None:
+        code = self.main(["quote", "--input", str(SAMPLE_PLATE), "--out", str(self.out)])
+        self.assertEqual(code, 0)
+        stem = SAMPLE_PLATE.stem
+        for suffix in (".quote.json", ".quote.md", ".pdf"):
+            self.assertTrue((self.out / f"{stem}{suffix}").is_file(), suffix)
+        payload = json.loads((self.out / f"{stem}.quote.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["schema"], "cad_quote/v1")
+        self.assertGreater(payload["totals"]["total"], 0)
+
+    def test_batch_produces_artifacts_per_file(self) -> None:
+        code = self.main(
+            ["quote", "--input", str(SAMPLE_PLATE), str(SAMPLE_BRACKET), "--out", str(self.out)]
+        )
+        self.assertEqual(code, 0)
+        for sample in (SAMPLE_PLATE, SAMPLE_BRACKET):
+            self.assertTrue((self.out / f"{sample.stem}.quote.json").is_file())
+
+    def test_no_pdf_flag_skips_pdf(self) -> None:
+        code = self.main(
+            ["quote", "--input", str(SAMPLE_PLATE), "--out", str(self.out), "--no-pdf"]
+        )
+        self.assertEqual(code, 0)
+        self.assertFalse((self.out / f"{SAMPLE_PLATE.stem}.pdf").exists())
+        self.assertTrue((self.out / f"{SAMPLE_PLATE.stem}.quote.md").is_file())
+
+    def test_material_and_rate_flags_are_applied(self) -> None:
+        code = self.main(
+            [
+                "quote", "--input", str(SAMPLE_PLATE), "--out", str(self.out),
+                "--material", "SUS304-2.0", "--scrap-rate", "0.25", "--tax-rate", "0.06",
+            ]
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads((self.out / f"{SAMPLE_PLATE.stem}.quote.json").read_text("utf-8"))
+        self.assertEqual(payload["material"]["material_id"], "SUS304-2.0")
+        self.assertAlmostEqual(payload["material"]["scrap_rate"], 0.25)
+        self.assertAlmostEqual(payload["totals"]["tax_rate"], 0.06)
+
+    def test_unknown_material_exits_non_zero_with_message(self) -> None:
+        code = self.main(
+            ["quote", "--input", str(SAMPLE_PLATE), "--out", str(self.out),
+             "--material", "NOT-A-MATERIAL"]
+        )
+        self.assertNotEqual(code, 0)
+
+    def test_missing_input_file_exits_non_zero(self) -> None:
+        code = self.main(
+            ["quote", "--input", str(self.out / "nope.dxf"), "--out", str(self.out)]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertFalse((self.out / "nope.quote.json").exists())
+
+
+class AnalyzeCommandTest(unittest.TestCase):
+    def setUp(self) -> None:
+        from cad_quote.cli import main
+
+        self.main = main
+        self.out = Path(tempfile.mkdtemp())
+
+    def test_analyze_writes_features_json(self) -> None:
+        target = self.out / "features.json"
+        code = self.main(["analyze", "--input", str(SAMPLE_PLATE), "--out", str(target)])
+        self.assertEqual(code, 0)
+        payload = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(payload["counts"], {"CIRCLE": 4, "LWPOLYLINE": 1})
+        self.assertIn("net_material_area_mm2", payload)
+
+
+if __name__ == "__main__":
+    unittest.main()
