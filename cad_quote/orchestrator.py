@@ -71,7 +71,11 @@ class StageExecutor(Protocol):
 
 
 class InlineStageExecutor:
-    """进程内阶段执行器（默认实现，零依赖）。"""
+    """进程内阶段执行器（默认实现，零依赖）。
+
+    ``scrap_rate`` / ``part_count`` 属性为**生效值**（显式入参优先，否则取报价级配置）；
+    构造后即只读，``run_stage`` 可被并发调用。
+    """
 
     def __init__(
         self,
