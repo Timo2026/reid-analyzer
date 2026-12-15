@@ -98,8 +98,11 @@ class AnalyzeCommandTest(unittest.TestCase):
         code = self.main(["analyze", "--input", str(SAMPLE_PLATE), "--out", str(target)])
         self.assertEqual(code, 0)
         payload = json.loads(target.read_text(encoding="utf-8"))
-        self.assertEqual(payload["counts"], {"CIRCLE": 4, "LWPOLYLINE": 1})
-        self.assertIn("net_material_area_mm2", payload)
+        # Nit（carry-over）：分析结果始终是同一个信封结构，调用方无需按成功/失败分支
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(len(payload["files"]), 1)
+        self.assertEqual(payload["files"][0]["counts"], {"CIRCLE": 4, "LWPOLYLINE": 1})
+        self.assertIn("net_material_area_mm2", payload["files"][0])
 
     def test_analyze_isolates_per_file_failure(self) -> None:
         target = self.out / "features.json"
@@ -114,13 +117,30 @@ class AnalyzeCommandTest(unittest.TestCase):
         self.assertEqual(len(payload["errors"]), 1)
         self.assertIn("missing.dxf", payload["errors"][0]["path"])
 
-    def test_analyze_single_file_shape_unchanged(self) -> None:
-        target = self.out / "single.json"
-        code = self.main(["analyze", "--input", str(SAMPLE_PLATE), "--out", str(target)])
-        self.assertEqual(code, 0)
-        payload = json.loads(target.read_text(encoding="utf-8"))
-        self.assertEqual(payload["counts"], {"CIRCLE": 4, "LWPOLYLINE": 1})
-        self.assertNotIn("files", payload)
+    def test_analyze_envelope_is_stable_for_one_and_many_inputs(self) -> None:
+        single = self.out / "single.json"
+        many = self.out / "many.json"
+        self.assertEqual(
+            self.main(["analyze", "--input", str(SAMPLE_PLATE), "--out", str(single)]), 0
+        )
+        self.assertEqual(
+            self.main(
+                ["analyze", "--input", str(SAMPLE_PLATE), str(SAMPLE_BRACKET),
+                 "--out", str(many)]
+            ),
+            0,
+        )
+        single_payload = json.loads(single.read_text(encoding="utf-8"))
+        many_payload = json.loads(many.read_text(encoding="utf-8"))
+        # 两态合一：两种输入规模都返回 {files: [...], errors: []}，且 files 元素结构一致
+        for payload in (single_payload, many_payload):
+            self.assertEqual(set(payload), {"files", "errors"})
+            self.assertEqual(payload["errors"], [])
+        self.assertEqual(len(single_payload["files"]), 1)
+        self.assertEqual(len(many_payload["files"]), 2)
+        self.assertEqual(
+            set(single_payload["files"][0]), set(many_payload["files"][0])
+        )
 
 
 if __name__ == "__main__":

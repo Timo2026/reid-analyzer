@@ -24,6 +24,55 @@ def _write(text: str) -> Path:
     return Path(handle.name)
 
 
+def _write_bytes(raw: bytes) -> Path:
+    handle = tempfile.NamedTemporaryFile("wb", suffix=".dxf", delete=False)
+    handle.write(raw)
+    handle.close()
+    return Path(handle.name)
+
+
+class EncodingDetectionTest(unittest.TestCase):
+    """Optional（carry-over）：编码探测顺序与不可达分支——不得静默按 GBK 吃掉 cp1252 字节。"""
+
+    def test_dwgcodepage_selects_codepage_instead_of_gbk(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        layer = "OUTL\u2019INE"  # cp1252 单字节 0x92（’）
+        text = build_dxf([line(0, 0, 5, 0, layer=layer)], layers=("0", layer),
+                         dwgcodepage="ANSI_1252")
+        doc = read_dxf(_write_bytes(text.encode("cp1252")))
+        self.assertIn(layer, doc.layers, doc.layers)
+        self.assertNotIn("OUTL\u6250INE", " ".join(doc.layers))
+        self.assertTrue(
+            any(warning.code == "encoding_non_utf8" for warning in doc.warnings), doc.warnings
+        )
+
+    def test_gbk_fallback_without_codepage_warns(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        layer = "外轮廓"
+        text = build_dxf([line(0, 0, 5, 0, layer=layer)], layers=("0", layer))
+        doc = read_dxf(_write_bytes(text.encode("gbk")))
+        self.assertIn(layer, doc.layers, doc.layers)
+        warning = next(w for w in doc.warnings if w.code == "encoding_non_utf8")
+        self.assertIn("gbk", warning.message)
+        self.assertTrue(warning.message_en.isascii(), warning.message_en)
+
+    def test_utf8_drawings_do_not_warn_about_encoding(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        doc = read_dxf(_write(build_dxf([line(0, 0, 5, 0)])))
+        self.assertFalse(any(w.code == "encoding_non_utf8" for w in doc.warnings), doc.warnings)
+
+    def test_undecodable_bytes_raise_instead_of_silent_mojibake(self) -> None:
+        from cad_quote.dxf import DxfError, read_dxf
+
+        # 0x81：UTF-8 非法、GBK 引导字节缺少合法后继、cp1252 未定义 → 三种都失败
+        with self.assertRaises(DxfError) as ctx:
+            read_dxf(_write_bytes(b"\x81\n\x81\n"))
+        self.assertIn("编码", str(ctx.exception))
+
+
 class ReadDxfTest(unittest.TestCase):
     def test_parses_plate_entity_counts(self) -> None:
         from cad_quote.dxf import read_dxf

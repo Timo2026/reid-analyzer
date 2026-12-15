@@ -14,8 +14,9 @@ def build_dxf(
     layers: tuple[str, ...] = ("0", "OUTLINE", "HOLES"),
     include_header: bool = True,
     include_entities: bool = True,
+    dwgcodepage: str | None = None,
 ) -> str:
-    """把实体组码拼成一份完整的 ASCII DXF 文本。"""
+    """把实体组码拼成一份完整的 ASCII DXF 文本；``dwgcodepage`` 声明 ``$DWGCODEPAGE``。"""
     out: list[str] = []
     if include_header:
         out += [
@@ -23,8 +24,10 @@ def build_dxf(
             "2", "HEADER",
             "9", "$ACADVER", "1", version,
             "9", "$INSUNITS", "70", str(insunits),
-            "0", "ENDSEC",
         ]
+        if dwgcodepage:
+            out += ["9", "$DWGCODEPAGE", "3", dwgcodepage]
+        out += ["0", "ENDSEC"]
     out += ["0", "SECTION", "2", "TABLES", "0", "TABLE", "2", "LAYER", "70", str(len(layers))]
     for name in layers:
         out += ["0", "LAYER", "2", name, "70", "0", "62", "7", "6", "CONTINUOUS"]
