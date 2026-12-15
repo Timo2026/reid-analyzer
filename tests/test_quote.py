@@ -111,6 +111,56 @@ def _bracket_quote() -> dict:
     )
 
 
+class ZeroMaterialAreaNotesTest(unittest.TestCase):
+    """R1：只有 LINE 轮廓 + 圆孔时净面积为 0，材料成本 0 必须在 notes 里告警。"""
+
+    def test_zero_net_area_warning_reaches_notes(self) -> None:
+        import tempfile
+
+        try:
+            from dxf_builder import build_dxf, circle, line
+        except ImportError:
+            from tests.dxf_builder import build_dxf, circle, line
+
+        from cad_quote.costing import compute_material_cost, load_materials
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import extract_features
+        from cad_quote.labor import compute_labor_cost, load_processes
+        from cad_quote.quote import build_quote
+
+        target = Path(
+            tempfile.NamedTemporaryFile("w", suffix=".dxf", delete=False, encoding="utf-8").name
+        )
+        target.write_text(
+            build_dxf(
+                [
+                    line(0, 0, 100, 0),
+                    line(100, 0, 100, 100),
+                    line(100, 100, 0, 100),
+                    line(0, 100, 0, 0),
+                    circle(30, 30, 5),
+                    circle(70, 70, 5),
+                ]
+            ),
+            encoding="utf-8",
+        )
+        doc = read_dxf(target)
+        features = extract_features(doc)
+        quote = build_quote(
+            source={"path": str(target), "file_name": target.name,
+                    "dxf_version": doc.version, "units": doc.units},
+            features=features,
+            material=compute_material_cost(features, load_materials(MATERIALS)["Q235B-3.0"]),
+            labor=compute_labor_cost(features, load_processes(LABOR)),
+            generated_at="2026-01-01T00:00:00+00:00",
+        )
+        self.assertAlmostEqual(quote["material"]["amount"], 0.0)
+        self.assertTrue(
+            any("净材料面积" in note for note in quote["notes"]),
+            quote["notes"],
+        )
+
+
 class RenderMarkdownTest(unittest.TestCase):
     def setUp(self) -> None:
         from cad_quote.quote import render_markdown

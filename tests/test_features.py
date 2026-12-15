@@ -141,5 +141,159 @@ class ExtractFeaturesTest(unittest.TestCase):
         self.assertAlmostEqual(restored.net_material_area_mm2, self.features.net_material_area_mm2)
 
 
+def _write_dxf(entities: list[list[str]], **kwargs) -> Path:
+    import tempfile
+
+    path = Path(tempfile.NamedTemporaryFile("w", suffix=".dxf", delete=False, encoding="utf-8").name)
+    path.write_text(build_dxf(entities, **kwargs), encoding="utf-8")
+    return path
+
+
+class ContourNestingTest(unittest.TestCase):
+    """R1：闭合轮廓按嵌套关系区分外轮廓 / 内孔（内孔不得计为材料面积）。"""
+
+    def test_nested_closed_polyline_is_a_hole(self) -> None:
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import extract_features
+
+        features = extract_features(
+            read_dxf(
+                _write_dxf(
+                    [
+                        lwpolyline([(0, 0), (100, 0), (100, 100), (0, 100)], closed=True),
+                        lwpolyline([(40, 40), (60, 40), (60, 60), (40, 60)], closed=True),
+                    ]
+                )
+            )
+        )
+        # 外轮廓 100×100 计材料面积，内部 20×20 计内孔（不累加）
+        self.assertAlmostEqual(features.closed_area_mm2, 10000.0)
+        self.assertAlmostEqual(features.inner_contour_area_mm2, 400.0)
+        self.assertAlmostEqual(features.hole_area_mm2, 400.0)
+        self.assertAlmostEqual(features.net_material_area_mm2, 9600.0)
+        roles = {entity.index: entity.contour_role for entity in features.entities}
+        self.assertEqual(roles, {0: "outer", 1: "inner"})
+
+    def test_island_inside_hole_counts_as_material(self) -> None:
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import extract_features
+
+        features = extract_features(
+            read_dxf(
+                _write_dxf(
+                    [
+                        lwpolyline([(0, 0), (100, 0), (100, 100), (0, 100)], closed=True),
+                        lwpolyline([(10, 10), (50, 10), (50, 50), (10, 50)], closed=True),
+                        lwpolyline([(20, 20), (30, 20), (30, 30), (20, 30)], closed=True),
+                    ]
+                )
+            )
+        )
+        # 奇偶规则：外轮廓 10000 + 岛 100；内孔 1600
+        self.assertAlmostEqual(features.closed_area_mm2, 10100.0)
+        self.assertAlmostEqual(features.inner_contour_area_mm2, 1600.0)
+        self.assertAlmostEqual(features.net_material_area_mm2, 10100.0 - 1600.0)
+        roles = [entity.contour_role for entity in features.entities]
+        self.assertEqual(roles, ["outer", "inner", "outer"])
+
+    def test_side_by_side_contours_are_all_outer(self) -> None:
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import extract_features
+
+        features = extract_features(
+            read_dxf(
+                _write_dxf(
+                    [
+                        lwpolyline([(0, 0), (10, 0), (10, 10), (0, 10)], closed=True),
+                        lwpolyline([(50, 50), (60, 50), (60, 60), (50, 60)], closed=True),
+                    ]
+                )
+            )
+        )
+        self.assertAlmostEqual(features.closed_area_mm2, 200.0)
+        self.assertAlmostEqual(features.inner_contour_area_mm2, 0.0)
+        self.assertAlmostEqual(features.net_material_area_mm2, 200.0)
+
+    def test_circle_inside_outer_contour_is_a_hole(self) -> None:
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import extract_features
+
+        features = extract_features(
+            read_dxf(
+                _write_dxf(
+                    [
+                        lwpolyline([(0, 0), (100, 0), (100, 100), (0, 100)], closed=True),
+                        circle(50, 50, 10),
+                    ]
+                )
+            )
+        )
+        self.assertAlmostEqual(features.closed_area_mm2, 10000.0)
+        self.assertAlmostEqual(features.hole_area_mm2, math.pi * 100.0)
+        self.assertAlmostEqual(features.net_material_area_mm2, 10000.0 - math.pi * 100.0)
+        self.assertFalse(any("净材料面积" in warning for warning in features.warnings))
+
+
+class ZeroNetAreaWarningTest(unittest.TestCase):
+    """R1：净材料面积为 0 时必须告警（不得静默出 0 材料成本）。"""
+
+    def test_line_outline_with_circle_holes_warns(self) -> None:
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import extract_features
+
+        features = extract_features(
+            read_dxf(
+                _write_dxf(
+                    [
+                        line(0, 0, 100, 0),
+                        line(100, 0, 100, 100),
+                        line(100, 100, 0, 100),
+                        line(0, 100, 0, 0),
+                        circle(30, 30, 5),
+                        circle(70, 70, 5),
+                    ]
+                )
+            )
+        )
+        self.assertAlmostEqual(features.closed_area_mm2, 0.0)
+        self.assertAlmostEqual(features.net_material_area_mm2, 0.0)
+        self.assertTrue(
+            any("净材料面积" in warning for warning in features.warnings),
+            features.warnings,
+        )
+
+    def test_hole_bigger_than_contour_warns(self) -> None:
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import extract_features
+
+        features = extract_features(
+            read_dxf(
+                _write_dxf(
+                    [
+                        lwpolyline([(0, 0), (10, 0), (10, 10), (0, 10)], closed=True),
+                        circle(5, 5, 50),
+                    ]
+                )
+            )
+        )
+        self.assertAlmostEqual(features.net_material_area_mm2, 0.0)
+        self.assertTrue(
+            any("净材料面积" in warning for warning in features.warnings),
+            features.warnings,
+        )
+
+    def test_warning_survives_dict_roundtrip(self) -> None:
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import FeatureSummary, extract_features
+
+        features = extract_features(
+            read_dxf(_write_dxf([line(0, 0, 10, 0), line(10, 0, 10, 10)]))
+        )
+        restored = FeatureSummary.from_dict(features.as_dict())
+        self.assertAlmostEqual(restored.net_material_area_mm2, 0.0)
+        self.assertTrue(any("净材料面积" in warning for warning in restored.warnings))
+        self.assertAlmostEqual(restored.inner_contour_area_mm2, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
