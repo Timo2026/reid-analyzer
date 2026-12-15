@@ -7,7 +7,8 @@
 * 解析入口收敛为 :func:`read_dxf`，返回 :class:`DxfDocument`；下游只依赖
   ``doc.entities``（``Entity(type, layer, attrs)``），因此可替换为外部
   ``cad-operations-skill`` 的同签名适配实现，而不影响特征/成本/工时/报价层。
-* 未展开的块引用（INSERT）与未支持实体一律进入 ``doc.warnings``，不静默丢弃。
+* 未展开的块引用（INSERT）与未支持实体一律进入 ``doc.warnings``（结构化告警，
+  :class:`cad_quote.warnings.WarningEntry`：code + 中英文），不静默丢弃。
 """
 
 from __future__ import annotations
@@ -16,6 +17,19 @@ import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
+
+from .warnings import (
+    WarningEntry,
+    degenerate_arc,
+    header_missing_acadver,
+    header_missing_insunits,
+    insert_not_expanded,
+    polyline_bulge_approximated,
+    polyline_vertex_count_mismatch,
+    polyline_vertex_skipped,
+    units_unitless,
+    unsupported_entities,
+)
 
 __all__ = ["DxfError", "Entity", "DxfDocument", "read_dxf", "SUPPORTED_VERSIONS"]
 
@@ -95,7 +109,7 @@ class DxfDocument:
     unit_scale: float
     layers: list[str] = field(default_factory=list)
     entities: list[Entity] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
+    warnings: list[WarningEntry] = field(default_factory=list)
 
 
 def _read_text(path: Path) -> str:
@@ -241,7 +255,7 @@ def _points_from_attrs(
 
 
 def _build_entity(
-    record: dict, index: int, scale: float, warnings: list[str]
+    record: dict, index: int, scale: float, warnings: list[WarningEntry]
 ) -> Entity | None:
     entity_type = record["type"]
     attrs = record["attrs"]
@@ -288,10 +302,7 @@ def _build_entity(
             # 起止角相同 = 退化圆弧（长度 0），不得扩成 360° 整圆：
             # 否则会虚增切割长度，进而抬高切割/焊接等按米计量的工时与成本
             sweep = 0.0
-            warnings.append(
-                f"ARC（第 {index} 个实体）起止角相同（start=end={start:g}°）："
-                "按退化圆弧处理（弧长 0），请核对原始图纸角度"
-            )
+            warnings.append(degenerate_arc(index, start))
         return Entity(
             index=index,
             type=entity_type,
@@ -309,10 +320,7 @@ def _build_entity(
         flags = _first(attrs, 70)
         closed = bool(int(float(flags)) & 1) if flags else False
         if any(code == 42 and _is_nonzero_number(value) for code, value in attrs):
-            warnings.append(
-                f"LWPOLYLINE（第 {index} 个实体）含 bulge 圆弧段，"
-                "长度按弦长近似计算，偏差需人工核对"
-            )
+            warnings.append(polyline_bulge_approximated(index, entity_type))
         points = _points_from_attrs(attrs, entity_type, scale)
         declared = _first(attrs, 90)
         if declared is not None:
@@ -322,8 +330,7 @@ def _build_entity(
                 expected_count = len(points)
             if expected_count != len(points):
                 warnings.append(
-                    f"LWPOLYLINE（第 {index} 个实体）声明顶点数 {expected_count}，"
-                    f"实际解析 {len(points)}"
+                    polyline_vertex_count_mismatch(index, expected_count, len(points))
                 )
         return Entity(
             index=index,
@@ -340,7 +347,7 @@ def _build_polyline(
     vertices: Sequence[dict],
     index: int,
     scale: float,
-    warnings: list[str],
+    warnings: list[WarningEntry],
 ) -> Entity:
     attrs = record["attrs"]
     layer = _first(attrs, 8) or "0"
@@ -357,7 +364,7 @@ def _build_polyline(
                 )
             )
         except DxfError as exc:
-            warnings.append(str(exc))
+            warnings.append(polyline_vertex_skipped(str(exc)))
     if not points:
         raise DxfError("POLYLINE 缺少 VERTEX 顶点（组码 10/20）")
     return Entity(
@@ -369,7 +376,7 @@ def _build_polyline(
 
 
 def _collect_entities(
-    body: Sequence[tuple[int, str]], scale: float, warnings: list[str]
+    body: Sequence[tuple[int, str]], scale: float, warnings: list[WarningEntry]
 ) -> list[Entity]:
     records = _records(body)
     entities: list[Entity] = []
@@ -395,9 +402,7 @@ def _collect_entities(
 
         if entity_type == "INSERT":
             block = _first(record["attrs"], 2) or "<未命名>"
-            warnings.append(
-                f"INSERT（块引用 {block}）未展开，块内几何未计入特征与材料用量"
-            )
+            warnings.append(insert_not_expanded(block))
             position += 1
             continue
 
@@ -416,16 +421,16 @@ def _collect_entities(
         ignored[entity_type] = ignored.get(entity_type, 0) + 1
         position += 1
 
-    for ignored_type, count in sorted(ignored.items()):
-        warnings.append(f"未支持实体类型 {ignored_type}（{count} 个）已忽略，需人工核对")
+    if ignored:
+        warnings.append(unsupported_entities(ignored))
 
     return entities
 
 
-def _resolve_units(header: dict[str, str], warnings: list[str]) -> tuple[str, float]:
+def _resolve_units(header: dict[str, str], warnings: list[WarningEntry]) -> tuple[str, float]:
     raw = header.get("$INSUNITS")
     if raw is None or raw == "":
-        warnings.append("HEADER 缺少 $INSUNITS，按 mm 处理")
+        warnings.append(header_missing_insunits())
         return "mm", 1.0
     try:
         code = int(float(raw))
@@ -435,14 +440,14 @@ def _resolve_units(header: dict[str, str], warnings: list[str]) -> tuple[str, fl
         raise DxfError(f"不支持的 $INSUNITS 取值 {code}（支持: {sorted(INSUNITS)}）")
     name, scale = INSUNITS[code]
     if name == "unitless":
-        warnings.append("$INSUNITS=0（无单位），按 mm 处理，请人工核对图纸单位")
+        warnings.append(units_unitless())
     return name, scale
 
 
-def _resolve_version(header: dict[str, str], warnings: list[str]) -> tuple[str, str]:
+def _resolve_version(header: dict[str, str], warnings: list[WarningEntry]) -> tuple[str, str]:
     raw = header.get("$ACADVER", "").strip()
     if not raw:
-        warnings.append("HEADER 缺少 $ACADVER，按 R2000 兼容解析，请人工核对")
+        warnings.append(header_missing_acadver())
         return "", "R2000"
     if raw not in SUPPORTED_VERSIONS:
         raise DxfError(
@@ -467,7 +472,7 @@ def read_dxf(path: str | Path) -> DxfDocument:
     if "ENTITIES" not in sections:
         raise DxfError(f"{file_path.name} 缺少 ENTITIES 段，无法提取几何特征")
 
-    warnings: list[str] = []
+    warnings: list[WarningEntry] = []
     header = _parse_header(sections["HEADER"])
     acadver, version = _resolve_version(header, warnings)
     units, scale = _resolve_units(header, warnings)

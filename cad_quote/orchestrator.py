@@ -102,7 +102,10 @@ class InlineStageExecutor:
         self._explicit_scrap_rate = scrap_rate
         self.scrap_rate = resolved.scrap_rate if scrap_rate is None else scrap_rate
         self.part_count = resolved.part_count if part_count is None else part_count
-        # 报价单唯一币种口径：显式入参优先，否则取报价级配置；透传到计价层写行与公式
+        # 报价单唯一币种口径：显式入参优先，否则取报价级配置。
+        # 与 scrap_rate 同理，只有**显式入参**才透传到计价层，否则行币种由单价表
+        # （materials.json#currency / labor_rates.json#currency）决定并记录配置出处。
+        self._explicit_currency = currency
         self.currency = resolved.currency if currency is None else currency
         self.policy = resolved
         self._materials = materials
@@ -137,18 +140,19 @@ class InlineStageExecutor:
             payload_rate = payload.get("scrap_rate")
             if payload_rate is not None:
                 line = compute_material_cost(
-                    features, spec, scrap_rate=float(payload_rate), currency=self.currency
+                    features, spec, scrap_rate=float(payload_rate),
+                    currency=self._explicit_currency,
                 )
             elif self._explicit_scrap_rate is not None:
                 line = compute_material_cost(
                     features,
                     spec,
                     scrap_rate=float(self._explicit_scrap_rate),
-                    currency=self.currency,
+                    currency=self._explicit_currency,
                 )
             else:
                 line = compute_material_cost(
-                    features, spec, policy=self.policy, currency=self.currency
+                    features, spec, policy=self.policy, currency=self._explicit_currency
                 )
             return {"line": line}
 
@@ -157,7 +161,8 @@ class InlineStageExecutor:
             payload_part_count = payload.get("part_count")
             part_count = self.part_count if payload_part_count is None else float(payload_part_count)
             lines = compute_labor_cost(
-                features, self._process_list(), part_count=part_count, currency=self.currency
+                features, self._process_list(), part_count=part_count,
+                currency=self._explicit_currency,
             )
             return {"lines": lines}
 
@@ -286,12 +291,6 @@ def run_batch(
     """
     file_paths = [Path(item) for item in paths]
     resolved_policy = policy if policy is not None else load_policy()
-    effective_scrap_rate = (
-        resolved_policy.scrap_rate if scrap_rate is None else scrap_rate
-    )
-    effective_part_count = (
-        resolved_policy.part_count if part_count is None else part_count
-    )
     if not file_paths:
         return {"quotes": [], "errors": []}
 

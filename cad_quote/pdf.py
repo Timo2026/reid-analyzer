@@ -2,6 +2,8 @@
 
 只使用内置 Base-14 字体（Helvetica / Helvetica-Bold），因此正文为 ASCII：
 中文材料名/工序名以英文名或编码呈现，中文完整口径见 Markdown 报价单。
+备注（notes）按语义分区渲染：``notes_en`` 逐条渲染，只有中文的备注汇总一行指向 Markdown
+（不把中文压成 ASCII 残片——那样只会留下 mm 数值与实体类型名，读者无法判断告警内容）。
 """
 
 from __future__ import annotations
@@ -13,12 +15,6 @@ __all__ = ["A4_WIDTH", "A4_HEIGHT", "SimplePdf", "render_pdf"]
 
 A4_WIDTH = 595.28
 A4_HEIGHT = 841.89
-
-
-def _drop_non_ascii(text: str) -> str:
-    """丢弃非 ASCII 字符并压缩空白，保留可读的英文/数值片段。"""
-    kept = "".join(char if 32 <= ord(char) <= 126 else " " for char in text)
-    return " ".join(kept.split())
 
 
 def _sanitize(text: str) -> str:
@@ -193,7 +189,8 @@ def render_pdf(quote: dict[str, Any], path: str | Path) -> Path:
     pdf.add("")
 
     pdf.add("MATERIAL COST", bold=True)
-    pdf.add(f"  Material: {material.get('material_id', '-')} ({material.get('name_en', '-')})")
+    material_name_en = material.get("material_name_en") or material.get("material_name") or "-"
+    pdf.add(f"  Material: {material.get('material_id', '-')} ({material_name_en})")
     pdf.add(
         f"  Usage: {material.get('usage_quantity', 0.0):.3f} kg    "
         f"Unit price: {material.get('unit_price', 0.0):.2f} {currency}/{material.get('price_unit', 'kg')}"
@@ -235,21 +232,15 @@ def render_pdf(quote: dict[str, Any], path: str | Path) -> Path:
     pdf.add("")
 
     pdf.add("NOTES", bold=True)
-    notes_en = quote.get("notes_en") or []
-    for note in notes_en:
+    # 备注分两段语义：``notes_en`` 是可渲染的英文备注（默认口径 + 结构化告警英文模板），
+    # ``notes_localized`` 是只有中文的备注（调用方补充 + 无英文模板的历史告警）。
+    # PDF 只逐条渲染前者；后者不压成 ASCII 残片（会只剩数字/实体名），只汇总一行指向 Markdown。
+    for note in quote.get("notes_en") or []:
         pdf.add(f"  - {note}")
-    # 其余备注（动态告警 / 调用方补充）在 PDF 中只保留可读的 ASCII 片段，
-    # 非 ASCII 内容统一汇总为一行指向 Markdown，避免正文出现成片的「?」。
-    omitted = 0
-    for note in quote.get("notes", [])[len(notes_en):]:
-        fragment = _drop_non_ascii(str(note))
-        if sum(char.isalpha() for char in fragment) >= 2:
-            pdf.add(f"  - {fragment}")
-        else:
-            omitted += 1
-    if omitted:
+    localized = quote.get("notes_localized") or []
+    if localized:
         pdf.add(
-            f"  - {omitted} localized note(s) omitted from the PDF; "
+            f"  - {len(localized)} localized note(s) omitted from the PDF; "
             "see the Markdown quote for the full text."
         )
 

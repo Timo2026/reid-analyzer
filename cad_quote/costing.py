@@ -7,6 +7,9 @@
 * 净面积 = 外轮廓面积 − 孔洞面积（见 :mod:`cad_quote.features`）
 * 损耗率默认取报价级配置 ``config/quote_policy.json#scrap_rate``（不硬编码），
   显式传参时以入参为准，出处写进 ``scrap_rate_provenance``
+* 币种 = **单价所在币种** ``config/materials.json#currency``（不取报价级配置：单价表与
+  报价币种本来就可能不一致），出处写进 ``currency_provenance``；显式 ``currency`` 与之
+  不一致直接 :class:`ConfigError` —— 本工具不含汇率换算，改标币种等于出示错误金额
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ class MaterialSpec:
     thickness_mm: float | None = None
     linear_density_kg_per_m: float | None = None
     currency: str = "CNY"
+    currency_provenance: str = ""
     provenance: str = ""
 
 
@@ -56,6 +60,7 @@ def _build_spec(
         unit_price=unit_price,
         price_unit=price_unit,
         currency=currency,
+        currency_provenance=f"{display}#currency",
         provenance=f"{display}#materials[{material_id}]",
     )
     if form == "plate":
@@ -112,8 +117,13 @@ def compute_material_cost(
     """按材料口径计算一条可追溯的材料成本行。
 
     ``scrap_rate`` 缺省（``None``）时取报价级配置（默认 ``config/quote_policy.json``），
-    代码内不保留损耗率默认数值。``currency`` 缺省时取报价级配置币种，再回落
-    ``config/materials.json#currency``；行 ``currency`` 与公式文案统一使用该币种。
+    代码内不保留损耗率默认数值。
+
+    ``currency`` 缺省时取 **材料单价所在币种** ``config/materials.json#currency``
+    （见 :attr:`MaterialSpec.currency`）——单价表币种才是金额口径，报价级配置的
+    ``currency`` 属于整张报价单的展示币种，由 :func:`cad_quote.quote.build_quote` 校验一致。
+    显式传入的 ``currency`` 与单价币种不一致时抛 :class:`ConfigError`：本工具不做汇率换算，
+    把 EUR 单价算出的金额标注成 CNY 等于出示错误金额。
     """
     if scrap_rate is None:
         resolved = policy if policy is not None else load_policy()
@@ -126,7 +136,16 @@ def compute_material_cost(
     if scrap_rate < 0:
         raise ValueError(f"损耗率（scrap_rate）不得为负数，实际 {scrap_rate}")
     if currency is None:
-        currency = policy.currency if policy is not None else spec.currency
+        currency = spec.currency
+        currency_provenance = spec.currency_provenance or f"{spec.provenance}#currency"
+    else:
+        if currency != spec.currency:
+            raise ConfigError(
+                f"材料 {spec.id} 的单价币种 {spec.currency!r} 与指定币种 {currency!r} 不一致："
+                "本工具不做汇率换算，改标币种会把金额按错误币种出单。"
+                f"请改用 {spec.currency!r} 币种的单价表，或统一 materials.json#currency 后再试"
+            )
+        currency_provenance = "调用方入参 currency"
     if not currency:
         raise ValueError("currency 不能为空")
 
@@ -181,6 +200,7 @@ def compute_material_cost(
         "price_unit": spec.price_unit,
         "amount": amount,
         "currency": currency,
+        "currency_provenance": currency_provenance,
         "formula": formula,
         "provenance": f"{spec.provenance}.unit_price",
     }

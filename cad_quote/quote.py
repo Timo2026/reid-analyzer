@@ -4,7 +4,16 @@ schema 固定 ``cad_quote/v1``；合计口径：``小计 = 材料成本 + 人工
 ``税额 = 小计 × 税率``，``总价 = 小计 + 税额``。
 
 税率与币种默认取报价级配置 ``config/quote_policy.json``（``tax_rate`` / ``currency``），
-代码内不保留税率默认数值；显式传参时以入参为准，出处写进 ``totals.tax_rate_provenance``。
+代码内不保留税率默认数值；显式传参时以入参为准，出处写进 ``totals.tax_rate_provenance`` /
+``totals.currency_provenance``。
+
+币种是 fail-closed 的：整张报价单只允许一个币种，任一行（材料行 / 工时行）的 ``currency``
+与 ``totals.currency`` 不一致即 :class:`ConfigError`——本工具不含汇率换算，改标币种会把
+「按 USD 单价算出的金额」标成 CNY 出单。
+
+备注按语义分区：``notes`` 中文（默认口径 + 告警中文 + 调用方备注）、``notes_en`` 英文
+（默认口径 + 告警 ``message_en``）、``notes_localized`` 只有中文的备注。PDF 逐条渲染
+``notes_en``，``notes_localized`` 只汇总一行，避免中文被压成 ASCII 残片。
 """
 
 from __future__ import annotations
@@ -12,6 +21,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
 
+from .config import ConfigError
 from .features import FeatureSummary
 from .policy import QuotePolicy, load_policy
 
@@ -37,13 +47,21 @@ DEFAULT_NOTES_EN: tuple[str, ...] = (
 )
 
 
-def _align_row_currency(row: dict[str, Any], currency: str) -> None:
-    """把成本行的币种与公式文案统一回写为报价币种（同一报价单不允许混币种）。"""
+def _require_row_currency(row: dict[str, Any], currency: str, subject: str) -> None:
+    """校验成本行币种与报价币种一致（不做静默改写，也不捏造出处）。
+
+    本工具不含汇率换算：把「按 USD 单价算出的金额」改标成 CNY 等于出示一个错误金额。
+    因此行币种不一致一律 :class:`ConfigError`（fail-closed），而不是改写 formula 文案。
+    行内缺少 ``currency``（外部构造的行）时按报价币种补齐，避免成为无币种裸金额。
+    """
     previous = row.get("currency")
     if previous and previous != currency:
-        formula = row.get("formula")
-        if isinstance(formula, str):
-            row["formula"] = formula.replace(previous, currency)
+        raise ConfigError(
+            f"{subject}的币种 {previous!r} 与报价币种 {currency!r} 不一致：本工具不做汇率换算，"
+            "混用会把该行金额按错误币种出单。请统一 config/materials.json / "
+            "config/labor_rates.json / config/quote_policy.json 的 currency"
+            "（或用 --currency 指定与单价表一致的币种）后重试"
+        )
     row["currency"] = currency
 
 
@@ -77,6 +95,11 @@ def build_quote(
         tax_rate_provenance = "调用方入参 tax_rate"
     if currency is None:
         currency = resolved.currency
+        currency_provenance = (
+            f"{resolved.provenance}#currency" if resolved.provenance else "报价级配置 currency"
+        )
+    else:
+        currency_provenance = "调用方入参 currency"
     if tax_rate < 0:
         raise ValueError(f"税率（tax_rate）不得为负数，实际 {tax_rate}")
     if not currency:
@@ -90,15 +113,23 @@ def build_quote(
 
     material_row = dict(material)
     labor_rows = [dict(line) for line in labor]
-    # 报价层统一回写行币种：totals.currency 是整张报价单的唯一币种口径，
-    # 材料行 / 工时行与公式文案都必须与之一致，避免同一报价单混用 CNY/USD 等。
-    _align_row_currency(material_row, currency)
+    # 整张报价单只允许一个币种：行币种不一致直接失败（不静默改写，更不做跨币种相加）。
+    _require_row_currency(material_row, currency, "材料行")
     for line in labor_rows:
-        _align_row_currency(line, currency)
+        _require_row_currency(line, currency, f"工时行 {line.get('process_id', '-')}")
 
+    warnings = list(features.warnings)
+    localized_extra = [str(note) for note in (extra_notes or [])]
     notes = list(DEFAULT_NOTES)
-    notes.extend(features.warnings)
-    notes.extend(extra_notes or [])
+    notes.extend(warning.message for warning in warnings)
+    notes.extend(localized_extra)
+    # PDF 侧按语义分区渲染：英文备注逐条渲染，只有中文的备注不逐条压成 ASCII 残片，
+    # 末尾汇总一行指向 Markdown 权威版本（不再用 notes[len(notes_en):] 位置切片猜测分区）。
+    notes_en = list(DEFAULT_NOTES_EN)
+    notes_en.extend(warning.message_en for warning in warnings if warning.message_en)
+    notes_localized = localized_extra + [
+        warning.message for warning in warnings if not warning.message_en
+    ]
 
     return {
         "schema": QUOTE_SCHEMA,
@@ -115,9 +146,11 @@ def build_quote(
             "tax": tax,
             "total": total,
             "currency": currency,
+            "currency_provenance": currency_provenance,
         },
         "notes": notes,
-        "notes_en": list(DEFAULT_NOTES_EN),
+        "notes_en": notes_en,
+        "notes_localized": notes_localized,
         "generated_at": generated_at or _iso_now(),
     }
 

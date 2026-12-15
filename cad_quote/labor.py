@@ -30,6 +30,7 @@ class ProcessSpec:
     norm_hours_per_unit: float
     hourly_rate: float
     currency: str = "CNY"
+    currency_provenance: str = ""
     provenance: str = ""
 
 
@@ -67,6 +68,7 @@ def load_processes(path: str | Path) -> list[ProcessSpec]:
                 ),
                 hourly_rate=require_number(item, "hourly_rate", context, minimum=0.0),
                 currency=currency,
+                currency_provenance=f"{display}#currency",
                 provenance=f"{display}#processes[{process_id}]",
             )
         )
@@ -90,13 +92,26 @@ def compute_labor_cost(
 ) -> list[dict[str, Any]]:
     """按工序顺序计算工时行（每行含工程量、定额、工时、金额、公式与出处）。
 
-    ``currency`` 缺省时取工时配置顶层 ``currency``（``config/labor_rates.json#currency``），
-    行 ``currency`` 与公式文案统一使用该币种。
+    ``currency`` 缺省时取工时配置顶层 ``currency``（``config/labor_rates.json#currency``，
+    即时薪所在币种），行 ``currency`` 与公式文案统一使用该币种，出处写进
+    ``currency_provenance``；显式传入的 ``currency`` 与配置币种不一致时抛
+    :class:`ConfigError`（本工具不做汇率换算，不得改标币种）。
     """
     if part_count < 0:
         raise ValueError(f"件数（part_count）不得为负数，实际 {part_count}")
+    config_currency = processes[0].currency if processes else "CNY"
+    config_provenance = processes[0].currency_provenance if processes else ""
     if currency is None:
-        currency = processes[0].currency if processes else "CNY"
+        currency = config_currency
+        currency_provenance = config_provenance or "config/labor_rates.json#currency"
+    else:
+        if currency != config_currency:
+            raise ConfigError(
+                f"工时配置的时薪币种 {config_currency!r} 与指定币种 {currency!r} 不一致："
+                "本工具不做汇率换算，改标币种会把金额按错误币种出单。"
+                f"请统一 config/labor_rates.json#currency 后再试"
+            )
+        currency_provenance = "调用方入参 currency"
     if not currency:
         raise ValueError("currency 不能为空")
 
@@ -122,6 +137,7 @@ def compute_labor_cost(
                 "hourly_rate": spec.hourly_rate,
                 "amount": amount,
                 "currency": currency,
+                "currency_provenance": currency_provenance,
                 "formula": formula,
                 "provenance": f"{spec.provenance}.norm_hours_per_unit",
             }
