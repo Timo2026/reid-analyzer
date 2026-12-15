@@ -58,6 +58,19 @@ class QuoteCommandTest(unittest.TestCase):
         self.assertAlmostEqual(payload["material"]["scrap_rate"], 0.25)
         self.assertAlmostEqual(payload["totals"]["tax_rate"], 0.06)
 
+    def test_duplicate_file_stems_do_not_overwrite(self) -> None:
+        import shutil
+
+        twin_dir = Path(tempfile.mkdtemp())
+        twin = twin_dir / "sample_plate.dxf"
+        shutil.copyfile(SAMPLE_PLATE, twin)
+        code = self.main(
+            ["quote", "--input", str(SAMPLE_PLATE), str(twin), "--out", str(self.out), "--no-pdf"]
+        )
+        self.assertEqual(code, 0)
+        produced = sorted(path.name for path in self.out.glob("*.quote.json"))
+        self.assertEqual(produced, ["sample_plate-2.quote.json", "sample_plate.quote.json"])
+
     def test_unknown_material_exits_non_zero_with_message(self) -> None:
         code = self.main(
             ["quote", "--input", str(SAMPLE_PLATE), "--out", str(self.out),

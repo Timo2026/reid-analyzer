@@ -109,8 +109,14 @@ def _cmd_quote(args: argparse.Namespace) -> int:
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
+    used_stems: dict[str, int] = {}
     for quote in result["quotes"]:
         stem = Path(quote["source"]["path"]).stem
+        if stem in used_stems:
+            used_stems[stem] += 1
+            stem = f"{stem}-{used_stems[stem]}"
+        else:
+            used_stems[stem] = 1
         json_path = out_dir / f"{stem}.quote.json"
         md_path = out_dir / f"{stem}.quote.md"
         json_path.write_text(json.dumps(quote, ensure_ascii=False, indent=2), encoding="utf-8")

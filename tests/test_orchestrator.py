@@ -118,6 +118,19 @@ class StageExecutorSeamTest(unittest.TestCase):
         self.assertTrue(seen)
         self.assertIn("path", seen[0])
 
+    def test_malformed_stage_result_surfaces_as_file_error(self) -> None:
+        from cad_quote.orchestrator import run_batch
+
+        class Malformed:
+            def run_stage(self, stage: str, payload: dict) -> dict:
+                return {}
+
+        result = run_batch([SAMPLES[0]], material_id="Q235B-3.0", stage_executor=Malformed(),
+                           generated_at=GENERATED_AT)
+        self.assertEqual(result["quotes"], [])
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertIn("features", result["errors"][0]["error"])
+
     def test_stage_error_surfaces_as_file_error(self) -> None:
         from cad_quote.orchestrator import run_batch
 

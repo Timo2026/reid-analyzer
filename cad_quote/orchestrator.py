@@ -120,6 +120,8 @@ class InlineStageExecutor:
 
 def _features_stage(executor: StageExecutor, path: Path) -> tuple[dict, dict]:
     result = executor.run_stage("features", {"path": str(path)})
+    if not isinstance(result, dict) or "features" not in result:
+        raise ValueError(f"features 阶段返回缺少 features 字段: {result!r}")
     source = result.get("source") or {"path": str(path), "file_name": path.name}
     return result["features"], source
 
@@ -147,10 +149,14 @@ def _quote_from_features(
             "scrap_rate": scrap_rate,
         },
     )
+    if not isinstance(material_result, dict) or "line" not in material_result:
+        raise ValueError(f"material_cost 阶段返回缺少 line 字段: {material_result!r}")
     labor_result = executor.run_stage(
         "labor",
         {"path": str(path), "features": feature_payload, "part_count": part_count},
     )
+    if not isinstance(labor_result, dict) or "lines" not in labor_result:
+        raise ValueError(f"labor 阶段返回缺少 lines 字段: {labor_result!r}")
     return build_quote(
         source=source,
         features=FeatureSummary.from_dict(feature_payload),
@@ -277,7 +283,7 @@ def run_batch(
         except Exception as exc:  # noqa: BLE001 - 单文件失败必须被隔离
             errors.append({"path": str(target), "error": f"{type(exc).__name__}: {exc}"})
 
-    def _run(stage, function) -> None:
+    def _run(function) -> None:
         if workers == 1:
             for index in range(len(file_paths)):
                 function(index)
@@ -285,8 +291,8 @@ def run_batch(
         with ThreadPoolExecutor(max_workers=workers) as pool:
             list(pool.map(function, range(len(file_paths))))
 
-    _run("parse", _parse)
-    _run("cost", _cost)
+    _run(_parse)
+    _run(_cost)
 
     return {
         "quotes": [quote for quote in quotes if quote is not None],
