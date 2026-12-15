@@ -26,6 +26,7 @@ from .dxf import DxfError, read_dxf
 from .features import extract_features
 from .labor import load_processes
 from .orchestrator import default_config_paths, run_batch
+from .policy import default_policy_path, load_policy
 from .pdf import render_pdf
 from .quote import render_markdown
 
@@ -49,10 +50,14 @@ def _parser() -> argparse.ArgumentParser:
     quote.add_argument("--material", default="Q235B-3.0", help="材料 id（见材料配置）")
     quote.add_argument("--materials-config", help="材料单价表路径（缺省 config/materials.json）")
     quote.add_argument("--labor-config", help="工时定额表路径（缺省 config/labor_rates.json）")
-    quote.add_argument("--scrap-rate", type=float, default=0.15, help="材料损耗率（默认 0.15）")
-    quote.add_argument("--tax-rate", type=float, default=0.13, help="税率（默认 0.13）")
-    quote.add_argument("--currency", default="CNY", help="币种（默认 CNY）")
-    quote.add_argument("--part-count", type=float, default=1.0, help="件数（按件计量的工序使用）")
+    quote.add_argument(
+        "--policy-config",
+        help="报价级配置路径（缺省 config/quote_policy.json：scrap_rate / tax_rate / currency / part_count）",
+    )
+    quote.add_argument("--scrap-rate", type=float, default=None, help="材料损耗率（缺省取报价级配置）")
+    quote.add_argument("--tax-rate", type=float, default=None, help="税率（缺省取报价级配置）")
+    quote.add_argument("--currency", default=None, help="币种（缺省取报价级配置）")
+    quote.add_argument("--part-count", type=float, default=None, help="件数（缺省取报价级配置）")
     quote.add_argument("--workers", type=int, default=None, help="批量并发数")
     quote.add_argument("--no-pdf", action="store_true", help="跳过 PDF 生成")
     return parser
@@ -60,9 +65,14 @@ def _parser() -> argparse.ArgumentParser:
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
     payloads = []
+    errors: list[dict[str, str]] = []
     for item in args.input:
-        document = read_dxf(item)
-        features = extract_features(document)
+        try:
+            document = read_dxf(item)
+            features = extract_features(document)
+        except (DxfError, ValueError, OSError) as exc:  # 与 run_batch 同口径：按文件隔离失败
+            errors.append({"path": str(Path(item)), "error": f"{type(exc).__name__}: {exc}"})
+            continue
         payload = features.as_dict()
         payload["source"] = {
             "path": str(Path(item)),
@@ -72,7 +82,13 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         }
         payloads.append(payload)
 
-    payload = payloads[0] if len(payloads) == 1 else {"files": payloads}
+    if errors:
+        payload: dict = {"files": payloads, "errors": errors}
+    elif len(payloads) == 1:
+        payload = payloads[0]
+    else:
+        payload = {"files": payloads}
+
     if args.out:
         target = Path(args.out)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -80,14 +96,19 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         print(f"特征已写入 {target}")
     else:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return 0
+
+    for error in errors:
+        print(f"错误: {error['path']}: {error['error']}", file=sys.stderr)
+    return 0 if not errors else 1
 
 
 def _cmd_quote(args: argparse.Namespace) -> int:
     materials_path = Path(args.materials_config) if args.materials_config else default_config_paths()[0]
     labor_path = Path(args.labor_config) if args.labor_config else default_config_paths()[1]
+    policy_path = Path(args.policy_config) if args.policy_config else default_policy_path()
     materials = load_materials(materials_path)
     processes = load_processes(labor_path)
+    policy = load_policy(policy_path)
 
     inputs = [Path(item) for item in args.input]
     missing = [str(item) for item in inputs if not item.is_file()]
@@ -105,6 +126,7 @@ def _cmd_quote(args: argparse.Namespace) -> int:
         currency=args.currency,
         part_count=args.part_count,
         max_workers=args.workers,
+        policy=policy,
     )
 
     out_dir = Path(args.out)

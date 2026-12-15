@@ -1,0 +1,8 @@
+{
+  "schema": "cad_quote.policy/v1",
+  "note": "报价级商务口径占位值（损耗率 / 税率 / 币种 / 件数），非商务口径。Issue #1 待确认项 2（损耗率与税率来源）确认后仅替换本文件，不改代码；命令行 --scrap-rate / --tax-rate / --currency / --part-count 可覆盖本配置。",
+  "currency": "CNY",
+  "scrap_rate": 0.15,
+  "tax_rate": 0.13,
+  "part_count": 1.0
+}

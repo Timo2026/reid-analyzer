@@ -13,6 +13,18 @@ JSON 可序列化字典，便于替换为跨进程/远程子代理实现）：
 默认实现 :class:`InlineStageExecutor` 在进程内执行；批量按文件并发（线程池）。
 接入外部 hermes 子代理时，实现同协议并通过 ``run_batch(..., stage_executor=...)``
 注入即可，其余层无需改动。
+
+**线程安全契约（实现方必须遵守）**：``run_stage`` 会被线程池**并发**调用（``max_workers>1``
+时同一 executor 实例同时服务多个文件），因此实现必须满足之一：
+
+* 无共享可变状态（纯函数式）；或
+* 对共享状态加锁（自带锁，不外露给编排层）。
+
+不得依赖调用顺序、不得在实例上累积可变状态（如缓存累加、计数器、连接复用）。
+``InlineStageExecutor`` 的配置读取在构造期一次性完成，之后 ``run_stage`` 只读。
+
+**商务口径**：``scrap_rate`` / ``tax_rate`` / ``currency`` / ``part_count`` 缺省（``None``）时
+一律取报价级配置 ``config/quote_policy.json``（见 :mod:`cad_quote.policy`），代码内不硬编码。
 """
 
 from __future__ import annotations
@@ -25,6 +37,7 @@ from .costing import MaterialSpec, compute_material_cost, load_materials, resolv
 from .dxf import read_dxf
 from .features import FeatureSummary, extract_features
 from .labor import compute_labor_cost, load_processes
+from .policy import QuotePolicy, load_policy
 from .quote import build_quote
 
 __all__ = [
@@ -45,7 +58,11 @@ def default_config_paths() -> tuple[Path, Path]:
 
 @runtime_checkable
 class StageExecutor(Protocol):
-    """子代理阶段执行协议（hermes 接入点）。"""
+    """子代理阶段执行协议（hermes 接入点）。
+
+    ``run_stage`` **会被并发调用**（批量线程池，``max_workers>1``）：实现方必须无共享可变
+    状态或自带锁；不得依赖调用顺序与实例内累积状态。payload/返回值必须 JSON 可序列化。
+    """
 
     def run_stage(self, stage: str, payload: dict) -> dict:  # pragma: no cover - protocol
         ...
@@ -58,27 +75,31 @@ class InlineStageExecutor:
         self,
         *,
         material_id: str | None = None,
-        scrap_rate: float = 0.15,
-        part_count: float = 1.0,
+        scrap_rate: float | None = None,
+        part_count: float | None = None,
         materials: dict[str, MaterialSpec] | None = None,
         processes=None,
+        policy: QuotePolicy | None = None,
     ) -> None:
+        resolved = policy if policy is not None else load_policy()
+        # 配置在构造期一次性读入：run_stage 之后只读，满足线程安全契约（不做惰性写入）
+        if materials is None:
+            materials_path, _ = default_config_paths()
+            materials = load_materials(materials_path)
+        if processes is None:
+            _, labor_path = default_config_paths()
+            processes = load_processes(labor_path)
         self.material_id = material_id
-        self.scrap_rate = scrap_rate
-        self.part_count = part_count
+        self.scrap_rate = resolved.scrap_rate if scrap_rate is None else scrap_rate
+        self.part_count = resolved.part_count if part_count is None else part_count
+        self.policy = resolved
         self._materials = materials
         self._processes = processes
 
     def _materials_map(self) -> dict[str, MaterialSpec]:
-        if self._materials is None:
-            materials_path, _ = default_config_paths()
-            self._materials = load_materials(materials_path)
         return self._materials
 
     def _process_list(self):
-        if self._processes is None:
-            _, labor_path = default_config_paths()
-            self._processes = load_processes(labor_path)
         return self._processes
 
     def run_stage(self, stage: str, payload: dict) -> dict:
@@ -134,11 +155,12 @@ def _quote_from_features(
     source: dict,
     material_id: str,
     scrap_rate: float,
-    tax_rate: float,
-    currency: str,
+    tax_rate: float | None,
+    currency: str | None,
     part_count: float,
     generated_at: str | None,
     extra_notes: Iterable[str] | None,
+    policy: QuotePolicy | None = None,
 ) -> dict[str, Any]:
     material_result = executor.run_stage(
         "material_cost",
@@ -166,6 +188,7 @@ def _quote_from_features(
         currency=currency,
         generated_at=generated_at,
         extra_notes=extra_notes,
+        policy=policy,
     )
 
 
@@ -175,23 +198,29 @@ def process_file(
     material_id: str,
     materials: dict[str, MaterialSpec] | None = None,
     processes=None,
-    scrap_rate: float = 0.15,
-    tax_rate: float = 0.13,
-    currency: str = "CNY",
-    part_count: float = 1.0,
+    scrap_rate: float | None = None,
+    tax_rate: float | None = None,
+    currency: str | None = None,
+    part_count: float | None = None,
     generated_at: str | None = None,
     stage_executor: StageExecutor | None = None,
     extra_notes: Iterable[str] | None = None,
+    policy: QuotePolicy | None = None,
 ) -> dict[str, Any]:
-    """对单个 DXF 产出报价单字典（三阶段顺序执行：特征 → 材料 → 工时）。"""
+    """对单个 DXF 产出报价单字典（三阶段顺序执行：特征 → 材料 → 工时）。
+
+    ``scrap_rate`` / ``tax_rate`` / ``currency`` / ``part_count`` 缺省（``None``）时取报价级配置。
+    """
     executor = stage_executor or InlineStageExecutor(
         material_id=material_id,
         scrap_rate=scrap_rate,
         part_count=part_count,
         materials=materials,
         processes=processes,
+        policy=policy,
     )
     file_path = Path(path)
+    resolved = policy if policy is not None else load_policy()
     feature_payload, source = _features_stage(executor, file_path)
     return _quote_from_features(
         executor=executor,
@@ -199,12 +228,13 @@ def process_file(
         feature_payload=feature_payload,
         source=source,
         material_id=material_id,
-        scrap_rate=scrap_rate,
+        scrap_rate=resolved.scrap_rate if scrap_rate is None else scrap_rate,
         tax_rate=tax_rate,
         currency=currency,
-        part_count=part_count,
+        part_count=resolved.part_count if part_count is None else part_count,
         generated_at=generated_at,
         extra_notes=extra_notes,
+        policy=resolved,
     )
 
 
@@ -214,17 +244,28 @@ def run_batch(
     material_id: str,
     materials: dict[str, MaterialSpec] | None = None,
     processes=None,
-    scrap_rate: float = 0.15,
-    tax_rate: float = 0.13,
-    currency: str = "CNY",
-    part_count: float = 1.0,
+    scrap_rate: float | None = None,
+    tax_rate: float | None = None,
+    currency: str | None = None,
+    part_count: float | None = None,
     max_workers: int | None = None,
     generated_at: str | None = None,
     stage_executor: StageExecutor | None = None,
     extra_notes: Iterable[str] | None = None,
+    policy: QuotePolicy | None = None,
 ) -> dict[str, Any]:
-    """批量处理：先并行解析全部文件，再并行计算各文件成本/工时；失败按文件隔离。"""
+    """批量处理：先并行解析全部文件，再并行计算各文件成本/工时；失败按文件隔离。
+
+    ``scrap_rate`` / ``tax_rate`` / ``currency`` / ``part_count`` 缺省（``None``）时取报价级配置。
+    """
     file_paths = [Path(item) for item in paths]
+    resolved_policy = policy if policy is not None else load_policy()
+    effective_scrap_rate = (
+        resolved_policy.scrap_rate if scrap_rate is None else scrap_rate
+    )
+    effective_part_count = (
+        resolved_policy.part_count if part_count is None else part_count
+    )
     if not file_paths:
         return {"quotes": [], "errors": []}
 
@@ -241,10 +282,11 @@ def run_batch(
 
     executor = stage_executor or InlineStageExecutor(
         material_id=material_id,
-        scrap_rate=scrap_rate,
-        part_count=part_count,
+        scrap_rate=effective_scrap_rate,
+        part_count=effective_part_count,
         materials=materials_map,
         processes=process_list,
+        policy=resolved_policy,
     )
     workers = max_workers if max_workers and max_workers > 0 else min(8, len(file_paths))
 
@@ -273,12 +315,13 @@ def run_batch(
                 feature_payload=feature_payload,
                 source=sources[index] or {"path": str(target), "file_name": target.name},
                 material_id=material_id,
-                scrap_rate=scrap_rate,
+                scrap_rate=effective_scrap_rate,
                 tax_rate=tax_rate,
                 currency=currency,
-                part_count=part_count,
+                part_count=effective_part_count,
                 generated_at=generated_at,
                 extra_notes=extra_notes,
+                policy=resolved_policy,
             )
         except Exception as exc:  # noqa: BLE001 - 单文件失败必须被隔离
             errors.append({"path": str(target), "error": f"{type(exc).__name__}: {exc}"})

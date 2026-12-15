@@ -141,7 +141,9 @@ class PolicyDrivenCostTest(unittest.TestCase):
         from cad_quote.costing import compute_material_cost
         from cad_quote.policy import load_policy
 
-        custom = load_policy(_write_json({"scrap_rate": 0.5, "tax_rate": 0.06}))
+        custom = load_policy(
+            _write_json({"scrap_rate": 0.5, "tax_rate": 0.06, "currency": "CNY", "part_count": 1.0})
+        )
         base = compute_material_cost(self.features, self.spec, scrap_rate=0.0)
         with_policy = compute_material_cost(self.features, self.spec, policy=custom)
         self.assertAlmostEqual(with_policy["usage_quantity"], base["usage_quantity"] * 1.5, places=9)
@@ -240,7 +242,7 @@ class PolicyDrivenCliTest(unittest.TestCase):
         self.assertAlmostEqual(payload["totals"]["tax_rate"], 0.06)
 
     def test_cli_flags_still_override_policy(self) -> None:
-        custom = _write_json({"scrap_rate": 0.4, "tax_rate": 0.06})
+        custom = _write_json({"scrap_rate": 0.4, "tax_rate": 0.06, "currency": "CNY", "part_count": 1.0})
         code = self.main(
             ["quote", "--input", str(SAMPLE_PLATE), "--out", str(self.out),
              "--policy-config", str(custom), "--scrap-rate", "0.25", "--tax-rate", "0.02", "--no-pdf"]

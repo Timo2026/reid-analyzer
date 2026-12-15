@@ -4,7 +4,9 @@
 
 * 板材（``form=plate``）：``用量(kg) = 净面积(m²) × 板厚(m) × 密度(kg/m³) × (1 + 损耗率)``
 * 型材（``form=profile``）：``用量(kg) = 切割长度(m) × 线密度(kg/m) × (1 + 损耗率)``
-* 净面积 = 闭合轮廓面积 − 圆孔面积（见 :mod:`cad_quote.features`）
+* 净面积 = 外轮廓面积 − 孔洞面积（见 :mod:`cad_quote.features`）
+* 损耗率默认取报价级配置 ``config/quote_policy.json#scrap_rate``（不硬编码），
+  显式传参时以入参为准，出处写进 ``scrap_rate_provenance``
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from typing import Any, Mapping
 
 from .config import ConfigError, load_json, require_number, require_text
 from .features import FeatureSummary
+from .policy import QuotePolicy, load_policy
 
 __all__ = ["ConfigError", "MaterialSpec", "load_materials", "compute_material_cost"]
 
@@ -94,9 +97,25 @@ def _format_kg(value: float) -> str:
 
 
 def compute_material_cost(
-    features: FeatureSummary, spec: MaterialSpec, *, scrap_rate: float = 0.15
+    features: FeatureSummary,
+    spec: MaterialSpec,
+    *,
+    scrap_rate: float | None = None,
+    policy: QuotePolicy | None = None,
 ) -> dict[str, Any]:
-    """按材料口径计算一条可追溯的材料成本行。"""
+    """按材料口径计算一条可追溯的材料成本行。
+
+    ``scrap_rate`` 缺省（``None``）时取报价级配置（默认 ``config/quote_policy.json``），
+    代码内不保留损耗率默认数值。
+    """
+    if scrap_rate is None:
+        resolved = policy if policy is not None else load_policy()
+        scrap_rate = resolved.scrap_rate
+        scrap_rate_provenance = resolved.scrap_rate_provenance()
+    else:
+        if policy is not None:
+            raise ConfigError("scrap_rate 与 policy 不可同时传入：损耗率口径只能有一个来源")
+        scrap_rate_provenance = "调用方入参 scrap_rate"
     if scrap_rate < 0:
         raise ValueError(f"损耗率（scrap_rate）不得为负数，实际 {scrap_rate}")
 
@@ -146,6 +165,7 @@ def compute_material_cost(
         "usage_unit": "kg",
         "usage_basis": usage_basis,
         "scrap_rate": scrap_rate,
+        "scrap_rate_provenance": scrap_rate_provenance,
         "unit_price": spec.unit_price,
         "price_unit": spec.price_unit,
         "amount": amount,

@@ -2,6 +2,9 @@
 
 schema 固定 ``cad_quote/v1``；合计口径：``小计 = 材料成本 + 人工成本``，
 ``税额 = 小计 × 税率``，``总价 = 小计 + 税额``。
+
+税率与币种默认取报价级配置 ``config/quote_policy.json``（``tax_rate`` / ``currency``），
+代码内不保留税率默认数值；显式传参时以入参为准，出处写进 ``totals.tax_rate_provenance``。
 """
 
 from __future__ import annotations
@@ -10,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
 
 from .features import FeatureSummary
+from .policy import QuotePolicy, load_policy
 
 __all__ = ["QUOTE_SCHEMA", "DEFAULT_NOTES", "build_quote", "render_markdown"]
 
@@ -33,12 +37,26 @@ def build_quote(
     features: FeatureSummary,
     material: dict[str, Any],
     labor: Sequence[dict[str, Any]],
-    tax_rate: float = 0.13,
-    currency: str = "CNY",
+    tax_rate: float | None = None,
+    currency: str | None = None,
     generated_at: str | None = None,
     extra_notes: Iterable[str] | None = None,
+    policy: QuotePolicy | None = None,
 ) -> dict[str, Any]:
-    """汇总出 ``cad_quote/v1`` 报价单字典。"""
+    """汇总出 ``cad_quote/v1`` 报价单字典。
+
+    ``tax_rate`` / ``currency`` 缺省（``None``）时取报价级配置。
+    """
+    resolved = policy
+    if (tax_rate is None or currency is None) and resolved is None:
+        resolved = load_policy()
+    if tax_rate is None:
+        tax_rate = resolved.tax_rate
+        tax_rate_provenance = resolved.tax_rate_provenance()
+    else:
+        tax_rate_provenance = "调用方入参 tax_rate"
+    if currency is None:
+        currency = resolved.currency
     if tax_rate < 0:
         raise ValueError(f"税率（tax_rate）不得为负数，实际 {tax_rate}")
     if not currency:
@@ -65,6 +83,7 @@ def build_quote(
             "labor_cost": labor_cost,
             "subtotal": subtotal,
             "tax_rate": tax_rate,
+            "tax_rate_provenance": tax_rate_provenance,
             "tax": tax,
             "total": total,
             "currency": currency,
@@ -131,7 +150,8 @@ def render_markdown(quote: dict[str, Any]) -> str:
         f"{material.get('price_unit', 'kg')} "
         f"| {_fmt(material.get('amount', 0.0))} {totals.get('currency', 'CNY')} "
         f"| {material.get('formula', '-')} "
-        f"| `{material.get('provenance', '-')}` |"
+        f"| `{material.get('provenance', '-')}`"
+        f"{(' / `' + material['scrap_rate_provenance'] + '`') if material.get('scrap_rate_provenance') else ''} |"
     )
     lines.append("")
 
@@ -160,7 +180,11 @@ def render_markdown(quote: dict[str, Any]) -> str:
     lines.append(f"| 材料成本 | {_fmt(totals['material_cost'])} |")
     lines.append(f"| 人工成本 | {_fmt(totals['labor_cost'])} |")
     lines.append(f"| 小计 | {_fmt(totals['subtotal'])} |")
-    lines.append(f"| 税额（税率 {_fmt(totals['tax_rate'], 2)}） | {_fmt(totals['tax'])} |")
+    rate_source = totals.get("tax_rate_provenance")
+    rate_label = f"税率 {_fmt(totals['tax_rate'], 2)}"
+    if rate_source:
+        rate_label += f"，出处 `{rate_source}`"
+    lines.append(f"| 税额（{rate_label}） | {_fmt(totals['tax'])} |")
     lines.append(f"| **总价** | **{_fmt(totals['total'])}** |")
     lines.append("")
 
