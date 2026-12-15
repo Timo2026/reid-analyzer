@@ -1,0 +1,176 @@
+"""S1-红：DXF 解析契约（cad_quote.dxf）。"""
+
+from __future__ import annotations
+
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+try:  # discover -s tests 时 tests/ 在 sys.path 上
+    from dxf_builder import build_dxf, circle, insert, line
+except ImportError:  # python3 -m unittest tests.test_xxx 时
+    from tests.dxf_builder import build_dxf, circle, insert, line
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SAMPLE_PLATE = REPO_ROOT / "examples" / "sample_plate.dxf"
+SAMPLE_BRACKET = REPO_ROOT / "examples" / "sample_bracket.dxf"
+
+
+def _write(text: str) -> Path:
+    handle = tempfile.NamedTemporaryFile("w", suffix=".dxf", delete=False, encoding="utf-8")
+    handle.write(text)
+    handle.close()
+    return Path(handle.name)
+
+
+class ReadDxfTest(unittest.TestCase):
+    def test_parses_plate_entity_counts(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        doc = read_dxf(SAMPLE_PLATE)
+        counts: dict[str, int] = {}
+        for entity in doc.entities:
+            counts[entity.type] = counts.get(entity.type, 0) + 1
+        self.assertEqual(counts, {"LWPOLYLINE": 1, "CIRCLE": 4})
+
+    def test_reads_header_version_and_units(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        doc = read_dxf(SAMPLE_PLATE)
+        self.assertEqual(doc.version, "R2000")
+        self.assertEqual(doc.units, "mm")
+        self.assertAlmostEqual(doc.unit_scale, 1.0)
+
+    def test_reads_layers(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        doc = read_dxf(SAMPLE_BRACKET)
+        self.assertIn("OUTLINE", doc.layers)
+        self.assertIn("HOLES", doc.layers)
+
+    def test_lwpolyline_vertices_and_closed_flag(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        doc = read_dxf(SAMPLE_PLATE)
+        poly = next(e for e in doc.entities if e.type == "LWPOLYLINE")
+        self.assertTrue(poly.attrs["closed"])
+        self.assertEqual(poly.attrs["points"][0], (0.0, 0.0))
+        self.assertEqual(poly.attrs["points"][2], (300.0, 200.0))
+
+    def test_polyline_vertex_children_are_folded_into_parent(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        path = _write(
+            build_dxf(
+                [
+                    [
+                        "0", "POLYLINE", "8", "OUTLINE", "70", "1",
+                        "0", "VERTEX", "8", "OUTLINE", "10", "0.0", "20", "0.0",
+                        "0", "VERTEX", "8", "OUTLINE", "10", "10.0", "20", "0.0",
+                        "0", "VERTEX", "8", "OUTLINE", "10", "10.0", "20", "10.0",
+                        "0", "SEQEND", "8", "OUTLINE",
+                    ]
+                ]
+            )
+        )
+        doc = read_dxf(path)
+        self.assertEqual(len(doc.entities), 1)
+        poly = doc.entities[0]
+        self.assertEqual(poly.type, "POLYLINE")
+        self.assertTrue(poly.attrs["closed"])
+        self.assertEqual(len(poly.attrs["points"]), 3)
+        self.assertFalse([e for e in doc.entities if e.type in {"VERTEX", "SEQEND"}])
+
+    def test_unsupported_version_raises_with_supported_list(self) -> None:
+        from cad_quote.dxf import DxfError, read_dxf
+
+        path = _write(build_dxf([line(0, 0, 10, 0)], version="AC1006"))
+        with self.assertRaises(DxfError) as ctx:
+            read_dxf(path)
+        self.assertIn("AC1006", str(ctx.exception))
+        self.assertIn("R2000", str(ctx.exception))
+
+    def test_binary_dxf_is_rejected(self) -> None:
+        from cad_quote.dxf import DxfError, read_dxf
+
+        handle = tempfile.NamedTemporaryFile("wb", suffix=".dxf", delete=False)
+        handle.write(b"AutoCAD Binary DXF\r\n\x1a\x00garbage")
+        handle.close()
+        with self.assertRaises(DxfError) as ctx:
+            read_dxf(Path(handle.name))
+        self.assertIn("ASCII", str(ctx.exception))
+
+    def test_missing_entities_section_raises(self) -> None:
+        from cad_quote.dxf import DxfError, read_dxf
+
+        path = _write(build_dxf([], include_entities=False))
+        with self.assertRaises(DxfError) as ctx:
+            read_dxf(path)
+        self.assertIn("ENTITIES", str(ctx.exception))
+
+    def test_missing_file_raises(self) -> None:
+        from cad_quote.dxf import DxfError, read_dxf
+
+        with self.assertRaises(DxfError):
+            read_dxf(SAMPLE_PLATE.parent / "does-not-exist.dxf")
+
+    def test_units_inch_scale(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        path = _write(build_dxf([line(0, 0, 1, 0)], insunits=1))
+        doc = read_dxf(path)
+        self.assertEqual(doc.units, "inch")
+        self.assertAlmostEqual(doc.unit_scale, 25.4)
+
+    def test_insert_and_unknown_entities_recorded_as_warnings(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        path = _write(build_dxf([insert("BOLT_M8"), line(0, 0, 5, 0)]))
+        doc = read_dxf(path)
+        types = [e.type for e in doc.entities]
+        self.assertEqual(types, ["LINE"])
+        joined = " | ".join(doc.warnings)
+        self.assertIn("INSERT", joined)
+        self.assertIn("BOLT_M8", joined)
+
+    def test_invalid_circle_radius_raises(self) -> None:
+        from cad_quote.dxf import DxfError, read_dxf
+
+        path = _write(build_dxf([circle(0, 0, 0)]))
+        with self.assertRaises(DxfError) as ctx:
+            read_dxf(path)
+        self.assertIn("半径", str(ctx.exception))
+
+    def test_arc_sweep_wraps_when_end_below_start(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        path = _write(
+            build_dxf(
+                [
+                    [
+                        "0", "ARC", "8", "OUTLINE",
+                        "10", "0.0", "20", "0.0", "40", "10.0",
+                        "50", "350.0", "51", "10.0",
+                    ]
+                ]
+            )
+        )
+        doc = read_dxf(path)
+        arc_entity = doc.entities[0]
+        # 350° → 10° 逆时针跨 20°，不得算成 -340°
+        self.assertAlmostEqual(arc_entity.attrs["sweep_deg"], 20.0)
+
+    def test_entities_keep_input_order(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        doc = read_dxf(SAMPLE_BRACKET)
+        self.assertEqual(
+            [e.type for e in doc.entities],
+            ["LINE", "LINE", "ARC", "LWPOLYLINE", "LWPOLYLINE", "CIRCLE"],
+        )
+        self.assertEqual([e.index for e in doc.entities], list(range(len(doc.entities))))
+
+
+if __name__ == "__main__":
+    unittest.main()

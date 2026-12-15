@@ -1,0 +1,47 @@
+{
+  "schema": "cad_quote.labor/v1",
+  "currency": "CNY",
+  "note": "默认占位工时定额与时薪，非商务口径。Issue #1 待确认项 2（工时定额标准）确认后仅替换本文件，不改代码。",
+  "processes": [
+    {
+      "id": "laser_cut",
+      "name": "激光切割",
+      "name_en": "Laser cutting",
+      "unit": "m",
+      "norm_hours_per_unit": 0.02,
+      "hourly_rate": 120.0
+    },
+    {
+      "id": "bend",
+      "name": "折弯",
+      "name_en": "Bending",
+      "unit": "piece",
+      "norm_hours_per_unit": 0.15,
+      "hourly_rate": 110.0
+    },
+    {
+      "id": "weld",
+      "name": "焊接",
+      "name_en": "Welding",
+      "unit": "m",
+      "norm_hours_per_unit": 0.25,
+      "hourly_rate": 130.0
+    },
+    {
+      "id": "deburr",
+      "name": "去毛刺",
+      "name_en": "Deburring",
+      "unit": "piece",
+      "norm_hours_per_unit": 0.05,
+      "hourly_rate": 90.0
+    },
+    {
+      "id": "assembly",
+      "name": "装配",
+      "name_en": "Assembly",
+      "unit": "fixed",
+      "norm_hours_per_unit": 0.3,
+      "hourly_rate": 100.0
+    }
+  ]
+}

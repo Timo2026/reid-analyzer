@@ -1,0 +1,56 @@
+{
+  "schema": "cad_quote.materials/v1",
+  "currency": "CNY",
+  "note": "默认占位单价，非商务口径。Issue #1 待确认项 2（材料单价表来源）确认后仅替换本文件，不改代码。",
+  "materials": [
+    {
+      "id": "Q235B-3.0",
+      "name": "Q235B 钢板 3mm",
+      "name_en": "Q235B steel plate 3mm",
+      "form": "plate",
+      "unit_price": 5.2,
+      "price_unit": "kg",
+      "density_kg_per_m3": 7850.0,
+      "thickness_mm": 3.0
+    },
+    {
+      "id": "Q235B-6.0",
+      "name": "Q235B 钢板 6mm",
+      "name_en": "Q235B steel plate 6mm",
+      "form": "plate",
+      "unit_price": 5.2,
+      "price_unit": "kg",
+      "density_kg_per_m3": 7850.0,
+      "thickness_mm": 6.0
+    },
+    {
+      "id": "SUS304-2.0",
+      "name": "SUS304 不锈钢板 2mm",
+      "name_en": "SUS304 stainless plate 2mm",
+      "form": "plate",
+      "unit_price": 24.0,
+      "price_unit": "kg",
+      "density_kg_per_m3": 7930.0,
+      "thickness_mm": 2.0
+    },
+    {
+      "id": "AL6061-3.0",
+      "name": "6061 铝板 3mm",
+      "name_en": "6061 aluminium plate 3mm",
+      "form": "plate",
+      "unit_price": 32.0,
+      "price_unit": "kg",
+      "density_kg_per_m3": 2700.0,
+      "thickness_mm": 3.0
+    },
+    {
+      "id": "Q235B-SHS40x40x2",
+      "name": "Q235B 方管 40x40x2",
+      "name_en": "Q235B square tube 40x40x2",
+      "form": "profile",
+      "unit_price": 6.4,
+      "price_unit": "kg",
+      "linear_density_kg_per_m": 2.31
+    }
+  ]
+}
