@@ -171,6 +171,70 @@ class ReadDxfTest(unittest.TestCase):
         )
         self.assertEqual([e.index for e in doc.entities], list(range(len(doc.entities))))
 
+    def test_arc_with_identical_angles_has_zero_sweep(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        path = _write(
+            build_dxf(
+                [
+                    [
+                        "0", "ARC", "8", "OUTLINE",
+                        "10", "0.0", "20", "0.0", "40", "10.0",
+                        "50", "45.0", "51", "45.0",
+                    ]
+                ]
+            )
+        )
+        doc = read_dxf(path)
+        arc_entity = doc.entities[0]
+        # 起止角相同 = 退化圆弧（长度 0），不得扩成 360° 整圆
+        self.assertAlmostEqual(arc_entity.attrs["sweep_deg"], 0.0)
+        self.assertTrue(
+            any("ARC" in warning and "起止角" in warning for warning in doc.warnings),
+            doc.warnings,
+        )
+
+    def test_bulge_zero_variants_are_not_flagged(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        for bulge in ("0", "0.0", "0.00", "0e0"):
+            with self.subTest(bulge=bulge):
+                path = _write(
+                    build_dxf(
+                        [
+                            [
+                                "0", "LWPOLYLINE", "8", "OUTLINE", "90", "3", "70", "1",
+                                "10", "0.0", "20", "0.0", "42", bulge,
+                                "10", "10.0", "20", "0.0", "42", bulge,
+                                "10", "10.0", "20", "10.0", "42", bulge,
+                            ]
+                        ]
+                    )
+                )
+                doc = read_dxf(path)
+                self.assertFalse(
+                    any("bulge" in warning for warning in doc.warnings),
+                    doc.warnings,
+                )
+
+    def test_non_zero_bulge_still_warns(self) -> None:
+        from cad_quote.dxf import read_dxf
+
+        path = _write(
+            build_dxf(
+                [
+                    [
+                        "0", "LWPOLYLINE", "8", "OUTLINE", "90", "3", "70", "1",
+                        "10", "0.0", "20", "0.0", "42", "0.5",
+                        "10", "10.0", "20", "0.0",
+                        "10", "10.0", "20", "10.0",
+                    ]
+                ]
+            )
+        )
+        doc = read_dxf(path)
+        self.assertTrue(any("bulge" in warning for warning in doc.warnings), doc.warnings)
+
 
 if __name__ == "__main__":
     unittest.main()

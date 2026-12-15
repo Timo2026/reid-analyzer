@@ -101,6 +101,27 @@ class AnalyzeCommandTest(unittest.TestCase):
         self.assertEqual(payload["counts"], {"CIRCLE": 4, "LWPOLYLINE": 1})
         self.assertIn("net_material_area_mm2", payload)
 
+    def test_analyze_isolates_per_file_failure(self) -> None:
+        target = self.out / "features.json"
+        missing = self.out / "missing.dxf"
+        code = self.main(
+            ["analyze", "--input", str(SAMPLE_PLATE), str(missing), "--out", str(target)]
+        )
+        self.assertNotEqual(code, 0)  # 与 quote 同口径：有失败即非 0
+        payload = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(len(payload["files"]), 1)
+        self.assertEqual(payload["files"][0]["counts"], {"CIRCLE": 4, "LWPOLYLINE": 1})
+        self.assertEqual(len(payload["errors"]), 1)
+        self.assertIn("missing.dxf", payload["errors"][0]["path"])
+
+    def test_analyze_single_file_shape_unchanged(self) -> None:
+        target = self.out / "single.json"
+        code = self.main(["analyze", "--input", str(SAMPLE_PLATE), "--out", str(target)])
+        self.assertEqual(code, 0)
+        payload = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(payload["counts"], {"CIRCLE": 4, "LWPOLYLINE": 1})
+        self.assertNotIn("files", payload)
+
 
 if __name__ == "__main__":
     unittest.main()

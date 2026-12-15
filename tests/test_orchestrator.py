@@ -144,6 +144,37 @@ class StageExecutorSeamTest(unittest.TestCase):
         self.assertEqual(len(result["errors"]), 1)
         self.assertIn("hermes", result["errors"][0]["error"])
 
+    def test_shared_executor_is_concurrency_safe(self) -> None:
+        from cad_quote.orchestrator import InlineStageExecutor, run_batch
+
+        shared = InlineStageExecutor(material_id="Q235B-3.0")
+        paths = SAMPLES * 4
+        result = run_batch(
+            paths, material_id="Q235B-3.0", stage_executor=shared,
+            max_workers=8, generated_at=GENERATED_AT,
+        )
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(len(result["quotes"]), len(paths))
+        first, second = result["quotes"][0], result["quotes"][1]
+        self.assertNotEqual(first["source"]["file_name"], second["source"]["file_name"])
+        # 同一 executor 复用两次结果必须一致（不得在实例上累积状态）
+        again = run_batch(
+            paths, material_id="Q235B-3.0", stage_executor=shared,
+            max_workers=1, generated_at=GENERATED_AT,
+        )
+        self.assertEqual(
+            json.dumps(result["quotes"], sort_keys=True),
+            json.dumps(again["quotes"], sort_keys=True),
+        )
+
+    def test_inline_executor_loads_config_at_construction(self) -> None:
+        from cad_quote.orchestrator import InlineStageExecutor
+
+        executor = InlineStageExecutor(material_id="Q235B-3.0")
+        # 构造期即读入只读配置：run_stage 期间不写实例状态（线程安全契约）
+        self.assertTrue(executor._materials)
+        self.assertTrue(executor._processes)
+
 
 if __name__ == "__main__":
     unittest.main()
