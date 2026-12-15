@@ -18,3 +18,13 @@ git clone https://github.com/Timo2026/reid-analyzer.git
 ## License
 
 MIT
+
+## CAD 报价流水线（cad-quote-pipeline）
+
+DXF 图纸 → 几何特征 → 材料成本 / 工时 → 报价单（JSON / Markdown / PDF），支持批量并行处理。
+
+```bash
+python3 -m cad_quote.cli quote --input examples/sample_plate.dxf --material Q235B-3.0 --out out/
+```
+
+详见 [skills/cad-quote-pipeline/SKILL.md](skills/cad-quote-pipeline/SKILL.md)。
