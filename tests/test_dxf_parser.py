@@ -130,9 +130,24 @@ class ReadDxfTest(unittest.TestCase):
         doc = read_dxf(path)
         types = [e.type for e in doc.entities]
         self.assertEqual(types, ["LINE"])
-        joined = " | ".join(doc.warnings)
+        joined = " | ".join(warning.message for warning in doc.warnings)
         self.assertIn("INSERT", joined)
         self.assertIn("BOLT_M8", joined)
+
+    def test_warnings_carry_stable_codes_and_ascii_english(self) -> None:
+        """Optional-1：解析层告警同样按 code + 英文模板结构化（PDF 侧不再出现中文残片）。"""
+        from cad_quote.dxf import read_dxf
+
+        path = _write(build_dxf([insert("BOLT_M8"), line(0, 0, 5, 0), ["0", "SPLINE", "8", "0"]]))
+        doc = read_dxf(path)
+        codes = [warning.code for warning in doc.warnings]
+        self.assertIn("insert_not_expanded", codes)
+        self.assertIn("unsupported_entities", codes)
+        for warning in doc.warnings:
+            self.assertTrue(warning.message_en.isascii(), warning.message_en)
+            self.assertTrue(warning.message_en.strip(), warning.message_en)
+        insert_warning = next(w for w in doc.warnings if w.code == "insert_not_expanded")
+        self.assertIn("BOLT_M8", insert_warning.message_en)
 
     def test_invalid_circle_radius_raises(self) -> None:
         from cad_quote.dxf import DxfError, read_dxf
@@ -190,7 +205,7 @@ class ReadDxfTest(unittest.TestCase):
         # 起止角相同 = 退化圆弧（长度 0），不得扩成 360° 整圆
         self.assertAlmostEqual(arc_entity.attrs["sweep_deg"], 0.0)
         self.assertTrue(
-            any("ARC" in warning and "起止角" in warning for warning in doc.warnings),
+            any("ARC" in warning.message and "起止角" in warning.message for warning in doc.warnings),
             doc.warnings,
         )
 
@@ -213,7 +228,7 @@ class ReadDxfTest(unittest.TestCase):
                 )
                 doc = read_dxf(path)
                 self.assertFalse(
-                    any("bulge" in warning for warning in doc.warnings),
+                    any("bulge" in warning.message for warning in doc.warnings),
                     doc.warnings,
                 )
 
@@ -233,7 +248,7 @@ class ReadDxfTest(unittest.TestCase):
             )
         )
         doc = read_dxf(path)
-        self.assertTrue(any("bulge" in warning for warning in doc.warnings), doc.warnings)
+        self.assertTrue(any("bulge" in warning.message for warning in doc.warnings), doc.warnings)
 
 
 if __name__ == "__main__":

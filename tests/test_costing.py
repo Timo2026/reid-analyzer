@@ -137,14 +137,50 @@ class ComputeMaterialCostTest(unittest.TestCase):
         self.assertIn("线密度", line["formula"])
 
     def test_explicit_currency_flows_into_row_and_formula(self) -> None:
+        from dataclasses import replace
+
         from cad_quote.costing import compute_material_cost
 
-        line = compute_material_cost(
-            self.features, self.materials["Q235B-3.0"], scrap_rate=0.15, currency="USD"
-        )
+        usd_spec = replace(self.materials["Q235B-3.0"], currency="USD")
+        line = compute_material_cost(self.features, usd_spec, scrap_rate=0.15, currency="USD")
         self.assertEqual(line["currency"], "USD")
         self.assertIn("USD", line["formula"])
         self.assertNotIn("CNY", line["formula"])
+
+    def test_currency_defaults_to_material_config(self) -> None:
+        """Nit-4：币种回落必须与 docstring 一致 —— 缺省取材料单价所在币种（materials.json#currency）。"""
+        from cad_quote.costing import compute_material_cost
+
+        line = compute_material_cost(self.features, self.materials["Q235B-3.0"])
+        self.assertEqual(line["currency"], self.materials["Q235B-3.0"].currency)
+        self.assertIn("materials.json#currency", line["currency_provenance"])
+
+    def test_policy_currency_does_not_relabel_row(self) -> None:
+        """Nit-4：报价级配置币种不得覆盖「单价所在币种」，二者不一致由报价层 fail-closed。"""
+        import tempfile
+        from pathlib import Path
+
+        from cad_quote.costing import compute_material_cost
+        from cad_quote.policy import load_policy
+
+        path = Path(tempfile.mkdtemp()) / "policy_usd.json"
+        path.write_text(
+            json.dumps({"scrap_rate": 0.15, "tax_rate": 0.13, "currency": "USD", "part_count": 1.0}),
+            encoding="utf-8",
+        )
+        line = compute_material_cost(
+            self.features, self.materials["Q235B-3.0"], policy=load_policy(path)
+        )
+        self.assertEqual(line["currency"], "CNY")
+        self.assertIn("CNY", line["formula"])
+
+    def test_explicit_currency_mismatch_raises(self) -> None:
+        from cad_quote.costing import ConfigError, compute_material_cost
+
+        with self.assertRaises(ConfigError) as ctx:
+            compute_material_cost(self.features, self.materials["Q235B-3.0"], currency="USD")
+        self.assertIn("USD", str(ctx.exception))
+        self.assertIn("汇率", str(ctx.exception))
 
     def test_negative_scrap_rate_is_rejected(self) -> None:
         from cad_quote.costing import compute_material_cost

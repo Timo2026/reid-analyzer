@@ -150,7 +150,10 @@ class PolicyDrivenCostTest(unittest.TestCase):
 
 
 class PolicyDrivenQuoteTest(unittest.TestCase):
-    def _quote(self, **kwargs):
+    def _quote(self, row_currency: str | None = None, **kwargs):
+        """``row_currency`` 显式指定时，成本行按该币种计价（用于币种一致性用例）。"""
+        from dataclasses import replace
+
         from cad_quote.costing import compute_material_cost, load_materials
         from cad_quote.dxf import read_dxf
         from cad_quote.features import extract_features
@@ -160,12 +163,18 @@ class PolicyDrivenQuoteTest(unittest.TestCase):
         doc = read_dxf(SAMPLE_PLATE)
         features = extract_features(doc)
         processes = load_processes(LABOR)
+        rows_currency = row_currency or "CNY"
+        spec = replace(load_materials(MATERIALS)["Q235B-3.0"], currency=rows_currency)
         return build_quote(
             source={"path": str(SAMPLE_PLATE), "file_name": SAMPLE_PLATE.name,
                     "dxf_version": doc.version, "units": doc.units},
             features=features,
-            material=compute_material_cost(features, load_materials(MATERIALS)["Q235B-3.0"]),
-            labor=compute_labor_cost(features, processes),
+            material=compute_material_cost(features, spec, currency=rows_currency),
+            labor=compute_labor_cost(
+                features,
+                [replace(process, currency=rows_currency) for process in processes],
+                currency=rows_currency,
+            ),
             generated_at=GENERATED_AT,
             **kwargs,
         )
@@ -187,7 +196,7 @@ class PolicyDrivenQuoteTest(unittest.TestCase):
         policy_path = _write_json(
             {"scrap_rate": 0.15, "tax_rate": 0.13, "currency": "USD", "part_count": 1.0}
         )
-        quote = self._quote(policy=load_policy(policy_path))
+        quote = self._quote(row_currency="USD", policy=load_policy(policy_path))
         self.assertEqual(quote["totals"]["currency"], "USD")
         self.assertEqual(quote["material"]["currency"], "USD")
         self.assertIn("USD", quote["material"]["formula"])
@@ -196,6 +205,18 @@ class PolicyDrivenQuoteTest(unittest.TestCase):
             self.assertEqual(line["currency"], "USD")
             self.assertIn("USD", line["formula"])
             self.assertNotIn("CNY", line["formula"])
+
+    def test_policy_currency_mismatch_raises(self) -> None:
+        """Optional-2：报价币种（USD）与成本行币种（CNY）不一致 → fail-closed，不静默改写。"""
+        from cad_quote.costing import ConfigError
+        from cad_quote.policy import load_policy
+
+        policy_path = _write_json(
+            {"scrap_rate": 0.15, "tax_rate": 0.13, "currency": "USD", "part_count": 1.0}
+        )
+        with self.assertRaises(ConfigError) as ctx:
+            self._quote(policy=load_policy(policy_path))
+        self.assertIn("汇率", str(ctx.exception))
 
     def test_explicit_tax_rate_overrides_policy(self) -> None:
         quote = self._quote(tax_rate=0.06)
@@ -218,10 +239,20 @@ class PolicyDrivenOrchestratorTest(unittest.TestCase):
         self.assertIn("quote_policy.json#tax_rate", quote["totals"]["tax_rate_provenance"])
 
     def test_run_batch_non_cny_currency_is_consistent(self) -> None:
+        from dataclasses import replace
+
+        from cad_quote.costing import load_materials
+        from cad_quote.labor import load_processes
         from cad_quote.orchestrator import run_batch
 
         result = run_batch(
-            [SAMPLE_PLATE], material_id="Q235B-3.0", currency="USD", generated_at=GENERATED_AT
+            [SAMPLE_PLATE],
+            material_id="Q235B-3.0",
+            materials={key: replace(spec, currency="USD")
+                       for key, spec in load_materials(MATERIALS).items()},
+            processes=[replace(process, currency="USD") for process in load_processes(LABOR)],
+            currency="USD",
+            generated_at=GENERATED_AT,
         )
         quote = result["quotes"][0]
         self.assertEqual(quote["totals"]["currency"], "USD")
@@ -232,6 +263,17 @@ class PolicyDrivenOrchestratorTest(unittest.TestCase):
             self.assertEqual(line["currency"], "USD")
             self.assertIn("USD", line["formula"])
             self.assertNotIn("CNY", line["formula"])
+
+    def test_run_batch_currency_mismatch_is_isolated_not_relabelled(self) -> None:
+        """Optional-2：批量下币种不一致按单文件失败隔离上报，不得静默改标币种。"""
+        from cad_quote.orchestrator import run_batch
+
+        result = run_batch(
+            [SAMPLE_PLATE], material_id="Q235B-3.0", currency="USD", generated_at=GENERATED_AT
+        )
+        self.assertEqual(result["quotes"], [])
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertIn("币种", result["errors"][0]["error"])
 
     def test_run_batch_explicit_overrides_win(self) -> None:
         from cad_quote.orchestrator import run_batch

@@ -13,7 +13,10 @@ LABOR = REPO_ROOT / "config" / "labor_rates.json"
 SAMPLE_PLATE = REPO_ROOT / "examples" / "sample_plate.dxf"
 
 
-def _build(**overrides):
+def _build(currency=None, row_currency=None, **overrides):
+    """``row_currency`` 独立于报价币种，用于构造「行币种 ≠ 报价币种」的不一致场景。"""
+    from dataclasses import replace
+
     from cad_quote.costing import compute_material_cost, load_materials
     from cad_quote.dxf import read_dxf
     from cad_quote.features import extract_features
@@ -24,8 +27,15 @@ def _build(**overrides):
     features = extract_features(doc)
     materials = load_materials(MATERIALS)
     processes = load_processes(LABOR)
-    material = compute_material_cost(features, materials["Q235B-3.0"], scrap_rate=0.15)
-    labor = compute_labor_cost(features, processes)
+    rows_currency = row_currency or currency or "CNY"
+    spec = replace(materials["Q235B-3.0"], currency=rows_currency)
+    material = compute_material_cost(
+        features, spec, scrap_rate=0.15, currency=rows_currency
+    )
+    labor = compute_labor_cost(
+        features, [replace(process, currency=rows_currency) for process in processes],
+        currency=rows_currency,
+    )
     kwargs = dict(
         source={
             "path": str(SAMPLE_PLATE),
@@ -37,6 +47,7 @@ def _build(**overrides):
         material=material,
         labor=labor,
         tax_rate=0.13,
+        currency=currency,
         generated_at="2026-01-01T00:00:00+00:00",
     )
     kwargs.update(overrides)
@@ -74,6 +85,25 @@ class BuildQuoteTest(unittest.TestCase):
             self.assertEqual(line["currency"], "USD")
             self.assertIn("USD", line["formula"])
             self.assertNotIn("CNY", line["formula"])
+
+    def test_row_currency_mismatch_raises_instead_of_relabelling(self) -> None:
+        """Optional-2：行币种与报价币种不一致必须失败，不得静默改写行币种与公式文案。"""
+        from cad_quote.costing import ConfigError
+
+        with self.assertRaises(ConfigError) as ctx:
+            _build(currency="USDT", row_currency="USD")
+        message = str(ctx.exception)
+        self.assertIn("USD", message)
+        self.assertIn("USDT", message)
+        # 不得出现「已按报价币种改写」式的静默行为
+        self.assertIn("汇率", message)
+
+    def test_currency_provenance_is_recorded(self) -> None:
+        from cad_quote.policy import load_policy
+
+        self.assertIn("quote_policy.json#currency", _build()["totals"]["currency_provenance"])
+        explicit = _build(currency="USD")
+        self.assertEqual(explicit["totals"]["currency_provenance"], "调用方入参 currency")
 
     def test_reproducible_for_fixed_generated_at(self) -> None:
         again = _build()

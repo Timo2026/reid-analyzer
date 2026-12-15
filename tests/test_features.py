@@ -18,6 +18,11 @@ SAMPLE_BRACKET = REPO_ROOT / "examples" / "sample_bracket.dxf"
 TAU = 2.0 * math.pi
 
 
+def join_warnings(warnings) -> str:
+    """把告警拼成一段可比对的文本（结构化告警取中文原文）。"""
+    return " ".join(warning.message for warning in warnings)
+
+
 class ExtractFeaturesTest(unittest.TestCase):
     def setUp(self) -> None:
         from cad_quote.dxf import read_dxf
@@ -92,12 +97,12 @@ class ExtractFeaturesTest(unittest.TestCase):
         self.assertEqual(features.counts, {"ARC": 1, "CIRCLE": 1, "LINE": 2, "LWPOLYLINE": 2})
 
     def test_warnings_are_propagated(self) -> None:
-        self.assertTrue(any("INSERT" in w for w in self.features.warnings) is False)
+        self.assertTrue(any("INSERT" in w.message for w in self.features.warnings) is False)
         from cad_quote.dxf import read_dxf
         from cad_quote.features import extract_features
 
         features = extract_features(read_dxf(SAMPLE_BRACKET))
-        self.assertTrue(any("INSERT" in w for w in features.warnings))
+        self.assertTrue(any("INSERT" in w.message for w in features.warnings))
 
     def test_units_are_scaled_to_mm(self) -> None:
         import tempfile
@@ -253,7 +258,7 @@ class ContourNestingTest(unittest.TestCase):
         self.assertAlmostEqual(features.closed_area_mm2, 10000.0)
         self.assertAlmostEqual(features.hole_area_mm2, math.pi * 100.0)
         self.assertAlmostEqual(features.net_material_area_mm2, 10000.0 - math.pi * 100.0)
-        self.assertFalse(any("净材料面积" in warning for warning in features.warnings))
+        self.assertFalse(any("净材料面积" in warning.message for warning in features.warnings))
 
 
 class ZeroNetAreaWarningTest(unittest.TestCase):
@@ -280,7 +285,7 @@ class ZeroNetAreaWarningTest(unittest.TestCase):
         self.assertAlmostEqual(features.closed_area_mm2, 0.0)
         self.assertAlmostEqual(features.net_material_area_mm2, 0.0)
         self.assertTrue(
-            any("净材料面积" in warning for warning in features.warnings),
+            any("净材料面积" in warning.message for warning in features.warnings),
             features.warnings,
         )
 
@@ -301,7 +306,7 @@ class ZeroNetAreaWarningTest(unittest.TestCase):
                 )
             )
         )
-        joined = " ".join(features.warnings)
+        joined = join_warnings(features.warnings)
         # 板材按净面积计，型材按切割长度计：告警需同时交代，避免型材被误称「材料成本按 0 计」
         self.assertIn("型材", joined)
         self.assertIn("净面积", joined)
@@ -322,7 +327,7 @@ class ZeroNetAreaWarningTest(unittest.TestCase):
         )
         self.assertAlmostEqual(features.net_material_area_mm2, 0.0)
         self.assertTrue(
-            any("净材料面积" in warning for warning in features.warnings),
+            any("净材料面积" in warning.message for warning in features.warnings),
             features.warnings,
         )
 
@@ -335,8 +340,148 @@ class ZeroNetAreaWarningTest(unittest.TestCase):
         )
         restored = FeatureSummary.from_dict(features.as_dict())
         self.assertAlmostEqual(restored.net_material_area_mm2, 0.0)
-        self.assertTrue(any("净材料面积" in warning for warning in restored.warnings))
+        self.assertTrue(any("净材料面积" in warning.message for warning in restored.warnings))
         self.assertAlmostEqual(restored.inner_contour_area_mm2, 0.0)
+
+
+class StructuredWarningTest(unittest.TestCase):
+    """Optional-1：告警必须带 code + 英文模板，PDF 才能按语义渲染（不靠中文残片猜）。"""
+
+    def _zero_net_features(self):
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import extract_features
+
+        return extract_features(
+            read_dxf(
+                _write_dxf(
+                    [
+                        line(0, 0, 100, 0),
+                        line(100, 0, 100, 100),
+                        line(100, 100, 0, 100),
+                        line(0, 100, 0, 0),
+                        circle(30, 30, 5),
+                    ]
+                )
+            )
+        )
+
+    def test_feature_warnings_carry_code_and_ascii_english_message(self) -> None:
+        features = self._zero_net_features()
+        target = [w for w in features.warnings if w.code.startswith("zero_net_area")]
+        self.assertEqual(len(target), 1, features.warnings)
+        entry = target[0]
+        self.assertTrue(entry.message_en.isascii(), entry.message_en)
+        self.assertIn("Net material area is 0", entry.message_en)
+        # 中文原文保留给 Markdown / notes
+        self.assertIn("净材料面积", entry.message)
+
+    def test_warning_as_dict_is_structured(self) -> None:
+        payload = self._zero_net_features().as_dict()
+        warnings = payload["warnings"]
+        self.assertTrue(warnings)
+        for item in warnings:
+            self.assertEqual(set(item), {"code", "message", "message_en"})
+            self.assertTrue(item["code"])
+            self.assertTrue(item["message_en"].isascii(), item)
+
+    def test_legacy_plain_string_warnings_still_load(self) -> None:
+        from cad_quote.features import FeatureSummary
+
+        restored = FeatureSummary.from_dict({"warnings": ["历史纯文本告警"]})
+        self.assertEqual(len(restored.warnings), 1)
+        self.assertEqual(restored.warnings[0].message, "历史纯文本告警")
+        self.assertEqual(restored.warnings[0].code, "unspecified")
+        self.assertEqual(restored.warnings[0].message_en, "")
+
+
+class CircleIslandContainmentTest(unittest.TestCase):
+    """Optional-3：圆岛判定用精确几何（圆心在内 + 无边距 < 半径），不是 64 点采样近似。"""
+
+    def test_circle_crossing_a_thin_hole_notch_is_not_an_island(self) -> None:
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import extract_features
+
+        # 内孔轮廓为 60x60 方框（20..80），右边中点开 1.5 mm × 1 mm 细槽；
+        # 圆 bbox 完全落在内孔 bbox 内，但圆周穿过细槽 → 不得判为材料岛。
+        hole = lwpolyline(
+            [
+                (20, 20), (80, 20), (80, 49.5), (78.5, 49.5), (78.5, 50.5),
+                (80, 50.5), (80, 80), (20, 80),
+            ],
+            closed=True,
+        )
+        features = extract_features(
+            read_dxf(
+                _write_dxf(
+                    [
+                        lwpolyline([(0, 0), (100, 0), (100, 100), (0, 100)], closed=True),
+                        hole,
+                        circle(50, 50, 29),
+                    ]
+                )
+            )
+        )
+        circle_roles = [
+            feature.contour_role for feature in features.entities if feature.type == "CIRCLE"
+        ]
+        self.assertEqual(circle_roles, [""], "穿过细槽的圆不得标注为外轮廓/材料岛")
+        hole_contour_area = 3600.0 - 1.5 * 1.0  # 60x60 方框减去 1.5 mm x 1 mm 细槽
+        self.assertAlmostEqual(features.hole_area_mm2, math.pi * 29.0 ** 2 + hole_contour_area)
+        self.assertAlmostEqual(
+            features.net_material_area_mm2, 10000.0 - hole_contour_area - math.pi * 29.0 ** 2
+        )
+
+    def test_circle_fully_inside_hole_contour_is_still_an_island(self) -> None:
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import extract_features
+
+        features = extract_features(
+            read_dxf(
+                _write_dxf(
+                    [
+                        lwpolyline([(0, 0), (100, 0), (100, 100), (0, 100)], closed=True),
+                        lwpolyline([(20, 20), (80, 20), (80, 80), (20, 80)], closed=True),
+                        circle(50, 50, 10),
+                    ]
+                )
+            )
+        )
+        circle_feature = next(
+            feature for feature in features.entities if feature.type == "CIRCLE"
+        )
+        self.assertEqual(circle_feature.contour_role, "outer")
+        self.assertAlmostEqual(features.closed_area_mm2, 10000.0 + math.pi * 100.0)
+        self.assertAlmostEqual(features.hole_area_mm2, 3600.0)
+
+    def test_shallow_notch_between_sample_points_is_not_an_island(self) -> None:
+        """在 64 点采样近似下会漏判的浅缺口：圆周只探入 0.07 mm，但确实穿过轮廓边界。"""
+        from cad_quote.dxf import read_dxf
+        from cad_quote.features import extract_features
+
+        # 60x60 方框内孔，右边中点附近有深 1.1 mm、宽 1.6 mm 的三角缺口（缺口的顶点落在圆周内）
+        hole = lwpolyline(
+            [
+                (20, 20), (80, 20), (80, 50.6), (78.9, 51.4), (80, 52.2), (80, 80), (20, 80),
+            ],
+            closed=True,
+        )
+        features = extract_features(
+            read_dxf(
+                _write_dxf(
+                    [
+                        lwpolyline([(0, 0), (100, 0), (100, 100), (0, 100)], closed=True),
+                        hole,
+                        circle(50, 50, 29),
+                    ]
+                )
+            )
+        )
+        circle_feature = next(
+            feature for feature in features.entities if feature.type == "CIRCLE"
+        )
+        self.assertEqual(circle_feature.contour_role, "", "圆周探入缺口 → 不是材料岛")
+        hole_contour_area = 3600.0 - 1.1 * 1.6 / 2.0  # 方框面积减去三角缺口
+        self.assertAlmostEqual(features.hole_area_mm2, math.pi * 29.0 ** 2 + hole_contour_area)
 
 
 if __name__ == "__main__":

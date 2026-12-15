@@ -115,13 +115,32 @@ class ComputeLaborCostTest(unittest.TestCase):
             json.dumps(line, ensure_ascii=False)
 
     def test_explicit_currency_flows_into_rows_and_formula(self) -> None:
+        from dataclasses import replace
+
         from cad_quote.labor import compute_labor_cost
 
-        lines = compute_labor_cost(self.features, self.processes, currency="USD")
+        usd_processes = [replace(process, currency="USD") for process in self.processes]
+        lines = compute_labor_cost(self.features, usd_processes, currency="USD")
         for line in lines:
             self.assertEqual(line["currency"], "USD")
             self.assertIn("USD", line["formula"])
             self.assertNotIn("CNY", line["formula"])
+
+    def test_currency_defaults_to_labor_config_and_records_provenance(self) -> None:
+        from cad_quote.labor import compute_labor_cost
+
+        lines = compute_labor_cost(self.features, self.processes)
+        for line in lines:
+            self.assertEqual(line["currency"], self.processes[0].currency)
+            self.assertIn("labor_rates.json#currency", line["currency_provenance"])
+
+    def test_explicit_currency_mismatch_raises(self) -> None:
+        from cad_quote.labor import ConfigError, compute_labor_cost
+
+        with self.assertRaises(ConfigError) as ctx:
+            compute_labor_cost(self.features, self.processes, currency="USD")
+        self.assertIn("USD", str(ctx.exception))
+        self.assertIn("汇率", str(ctx.exception))
 
     def test_total_hours_and_amount_sum(self) -> None:
         from cad_quote.labor import compute_labor_cost
