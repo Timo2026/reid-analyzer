@@ -1,0 +1,477 @@
+"""ASCII DXF 读取与几何实体解析。
+
+设计约束（见 docs/issue-1/plan.md §2.1 / §2.2）：
+
+* 只支持 **ASCII DXF**；二进制 DXF 明确报错，不做静默兼容。
+* 把 ``$INSUNITS`` 就在解析阶段换算为 **mm**，下游一律按 mm 计算，避免单位混用。
+* 解析入口收敛为 :func:`read_dxf`，返回 :class:`DxfDocument`；下游只依赖
+  ``doc.entities``（``Entity(type, layer, attrs)``），因此可替换为外部
+  ``cad-operations-skill`` 的同签名适配实现，而不影响特征/成本/工时/报价层。
+* 未展开的块引用（INSERT）与未支持实体一律进入 ``doc.warnings``，不静默丢弃。
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable, Sequence
+
+__all__ = ["DxfError", "Entity", "DxfDocument", "read_dxf", "SUPPORTED_VERSIONS"]
+
+BINARY_MAGIC = b"AutoCAD Binary DXF"
+
+#: ``$ACADVER`` → 人类可读版本标签。
+SUPPORTED_VERSIONS: dict[str, str] = {
+    "AC1009": "R12",
+    "AC1012": "R13",
+    "AC1014": "R14",
+    "AC1015": "R2000",
+    "AC1018": "R2004",
+    "AC1021": "R2007",
+    "AC1024": "R2010",
+    "AC1027": "R2013",
+    "AC1032": "R2018",
+}
+
+#: ``$INSUNITS`` → (单位名, 换算到 mm 的系数)。
+INSUNITS: dict[int, tuple[str, float]] = {
+    0: ("unitless", 1.0),
+    1: ("inch", 25.4),
+    2: ("feet", 304.8),
+    3: ("miles", 1609344.0),
+    4: ("mm", 1.0),
+    5: ("cm", 10.0),
+    6: ("m", 1000.0),
+    7: ("km", 1_000_000.0),
+    8: ("microinch", 0.0000254),
+    9: ("mil", 0.0254),
+    10: ("yard", 914.4),
+    11: ("angstrom", 1e-7),
+    12: ("nm", 1e-6),
+    13: ("micron", 1e-3),
+    14: ("dm", 100.0),
+    15: ("dam", 10_000.0),
+    16: ("hm", 100_000.0),
+    17: ("gm", 1e9),
+    18: ("au", 1.495978707e14),
+    19: ("ly", 9.4607304725808e18),
+    20: ("pc", 3.0856775814913673e19),
+}
+
+_SUPPORTED_ENTITY_TYPES = ("LINE", "CIRCLE", "ARC", "LWPOLYLINE", "POLYLINE")
+_SILENT_ENTITY_TYPES = ("SEQEND", "VERTEX", "ENDBLK", "BLOCK")
+
+
+class DxfError(ValueError):
+    """DXF 读取/解析失败（版本不支持、结构缺失、几何参数非法等）。"""
+
+
+@dataclass
+class Entity:
+    """一个几何实体。
+
+    ``attrs`` 中的坐标已按 ``$INSUNITS`` 换算为 mm：
+
+    * ``LINE``：``start``、``end``（``(x, y)``）
+    * ``CIRCLE``：``center``、``radius_mm``
+    * ``ARC``：``center``、``radius_mm``、``start_angle``、``end_angle``、``sweep_deg``
+    * ``LWPOLYLINE`` / ``POLYLINE``：``points``（``[(x, y), ...]``）、``closed``
+    """
+
+    index: int
+    type: str
+    layer: str
+    attrs: dict
+
+
+@dataclass
+class DxfDocument:
+    source: str
+    acadver: str
+    version: str
+    units: str
+    unit_scale: float
+    layers: list[str] = field(default_factory=list)
+    entities: list[Entity] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _read_text(path: Path) -> str:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise DxfError(f"无法读取 DXF 文件 {path}: {exc}") from exc
+    if raw.startswith(BINARY_MAGIC):
+        raise DxfError(
+            f"{path.name} 是二进制 DXF（{BINARY_MAGIC.decode('ascii')}），"
+            "不受支持；请在 CAD 中另存为 ASCII DXF 后重试"
+        )
+    for encoding in ("utf-8-sig", "gbk", "latin-1"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise DxfError(f"{path.name} 文本编码无法识别（已尝试 utf-8 / gbk / latin-1）")
+
+
+def _iter_pairs(lines: Iterable[str]) -> Iterable[tuple[int, str]]:
+    """把 DXF 的行流折成 (组码, 值) 对。"""
+    iterator = iter(lines)
+    line_no = 0
+    for code_line in iterator:
+        line_no += 1
+        value_line = next(iterator, None)
+        line_no += 1
+        if value_line is None:
+            raise DxfError(f"组码流在第 {line_no} 行截断：组码 {code_line.strip()!r} 缺少值行")
+        code_text = code_line.strip()
+        try:
+            code = int(code_text)
+        except ValueError as exc:
+            raise DxfError(f"第 {line_no - 1} 行不是合法组码: {code_text!r}") from exc
+        yield code, value_line.rstrip("\r\n")
+
+
+def _split_sections(pairs: Sequence[tuple[int, str]]) -> dict[str, list[tuple[int, str]]]:
+    sections: dict[str, list[tuple[int, str]]] = {}
+    index = 0
+    total = len(pairs)
+    while index < total:
+        code, value = pairs[index]
+        if code == 0 and value.strip() == "SECTION":
+            if index + 1 >= total or pairs[index + 1][0] != 2:
+                raise DxfError("SECTION 缺少段名（组码 2）")
+            name = pairs[index + 1][1].strip()
+            index += 2
+            body: list[tuple[int, str]] = []
+            while index < total and not (pairs[index][0] == 0 and pairs[index][1].strip() == "ENDSEC"):
+                body.append(pairs[index])
+                index += 1
+            sections.setdefault(name, []).extend(body)
+            index += 1  # 跳过 ENDSEC
+            continue
+        index += 1
+    return sections
+
+
+def _parse_header(body: Sequence[tuple[int, str]]) -> dict[str, str]:
+    header: dict[str, str] = {}
+    index = 0
+    total = len(body)
+    while index < total:
+        code, value = body[index]
+        if code == 9:
+            name = value.strip()
+            if index + 1 < total and body[index + 1][0] != 9:
+                header[name] = body[index + 1][1].strip()
+                index += 2
+                continue
+        index += 1
+    return header
+
+
+def _records(body: Sequence[tuple[int, str]]) -> list[dict]:
+    """把段内容折成 ``[{type, attrs}]``；``attrs`` 保留重复组码的顺序。"""
+    records: list[dict] = []
+    current: dict | None = None
+    for code, value in body:
+        if code == 0:
+            if current is not None:
+                records.append(current)
+            current = {"type": value.strip(), "attrs": []}
+        elif current is not None:
+            current["attrs"].append((code, value))
+    if current is not None:
+        records.append(current)
+    return records
+
+
+def _first(attrs: Sequence[tuple[int, str]], code: int) -> str | None:
+    for attr_code, value in attrs:
+        if attr_code == code:
+            return value.strip()
+    return None
+
+
+def _require_number(
+    attrs: Sequence[tuple[int, str]], code: int, entity_type: str, what: str
+) -> float:
+    raw = _first(attrs, code)
+    if raw is None or raw == "":
+        raise DxfError(f"{entity_type} 缺少 {what}（组码 {code}）")
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise DxfError(f"{entity_type} 的 {what} 不是数值: {raw!r}") from exc
+
+
+def _points_from_attrs(
+    attrs: Sequence[tuple[int, str]], entity_type: str, scale: float
+) -> list[tuple[float, float]]:
+    points: list[list[float | None]] = []
+    for code, value in attrs:
+        if code == 10:
+            try:
+                points.append([float(value) * scale, None])
+            except ValueError as exc:
+                raise DxfError(f"{entity_type} 的 x 坐标不是数值: {value!r}") from exc
+        elif code == 20 and points and points[-1][1] is None:
+            try:
+                points[-1][1] = float(value) * scale
+            except ValueError as exc:
+                raise DxfError(f"{entity_type} 的 y 坐标不是数值: {value!r}") from exc
+    if not points:
+        raise DxfError(f"{entity_type} 缺少顶点坐标（组码 10/20）")
+    if any(y is None for _, y in points):
+        raise DxfError(f"{entity_type} 存在缺少 y 坐标（组码 20）的顶点")
+    return [(float(x), float(y)) for x, y in points if y is not None]
+
+
+def _build_entity(
+    record: dict, index: int, scale: float, warnings: list[str]
+) -> Entity | None:
+    entity_type = record["type"]
+    attrs = record["attrs"]
+    layer = _first(attrs, 8) or "0"
+
+    if entity_type == "LINE":
+        x1 = _require_number(attrs, 10, entity_type, "起点 x")
+        y1 = _require_number(attrs, 20, entity_type, "起点 y")
+        x2 = _require_number(attrs, 11, entity_type, "终点 x")
+        y2 = _require_number(attrs, 21, entity_type, "终点 y")
+        return Entity(
+            index=index,
+            type=entity_type,
+            layer=layer,
+            attrs={
+                "start": (x1 * scale, y1 * scale),
+                "end": (x2 * scale, y2 * scale),
+            },
+        )
+
+    if entity_type == "CIRCLE":
+        cx = _require_number(attrs, 10, entity_type, "圆心 x")
+        cy = _require_number(attrs, 20, entity_type, "圆心 y")
+        radius = _require_number(attrs, 40, entity_type, "半径")
+        if radius <= 0:
+            raise DxfError(f"CIRCLE 半径必须为正数，实际 {radius}")
+        return Entity(
+            index=index,
+            type=entity_type,
+            layer=layer,
+            attrs={"center": (cx * scale, cy * scale), "radius_mm": radius * scale},
+        )
+
+    if entity_type == "ARC":
+        cx = _require_number(attrs, 10, entity_type, "圆心 x")
+        cy = _require_number(attrs, 20, entity_type, "圆心 y")
+        radius = _require_number(attrs, 40, entity_type, "半径")
+        start = _require_number(attrs, 50, entity_type, "起始角")
+        end = _require_number(attrs, 51, entity_type, "终止角")
+        if radius <= 0:
+            raise DxfError(f"ARC 半径必须为正数，实际 {radius}")
+        sweep = (end - start) % 360.0
+        if math.isclose(sweep, 0.0, abs_tol=1e-9):
+            sweep = 360.0
+        return Entity(
+            index=index,
+            type=entity_type,
+            layer=layer,
+            attrs={
+                "center": (cx * scale, cy * scale),
+                "radius_mm": radius * scale,
+                "start_angle": start,
+                "end_angle": end,
+                "sweep_deg": sweep,
+            },
+        )
+
+    if entity_type == "LWPOLYLINE":
+        flags = _first(attrs, 70)
+        closed = bool(int(float(flags)) & 1) if flags else False
+        if any(code == 42 and value.strip() not in ("", "0.0", "0") for code, value in attrs):
+            warnings.append(
+                f"LWPOLYLINE（第 {index} 个实体）含 bulge 圆弧段，"
+                "长度按弦长近似计算，偏差需人工核对"
+            )
+        points = _points_from_attrs(attrs, entity_type, scale)
+        declared = _first(attrs, 90)
+        if declared is not None:
+            try:
+                expected_count = int(float(declared))
+            except ValueError:
+                expected_count = len(points)
+            if expected_count != len(points):
+                warnings.append(
+                    f"LWPOLYLINE（第 {index} 个实体）声明顶点数 {expected_count}，"
+                    f"实际解析 {len(points)}"
+                )
+        return Entity(
+            index=index,
+            type=entity_type,
+            layer=layer,
+            attrs={"points": points, "closed": closed},
+        )
+
+    return None  # POLYLINE 由调用方按 VERTEX 子记录单独组装
+
+
+def _build_polyline(
+    record: dict,
+    vertices: Sequence[dict],
+    index: int,
+    scale: float,
+    warnings: list[str],
+) -> Entity:
+    attrs = record["attrs"]
+    layer = _first(attrs, 8) or "0"
+    flags = _first(attrs, 70)
+    closed = bool(int(float(flags)) & 1) if flags else False
+    points: list[tuple[float, float]] = []
+    for vertex in vertices:
+        vertex_attrs = vertex["attrs"]
+        try:
+            points.append(
+                (
+                    _require_number(vertex_attrs, 10, "POLYLINE/VERTEX", "x") * scale,
+                    _require_number(vertex_attrs, 20, "POLYLINE/VERTEX", "y") * scale,
+                )
+            )
+        except DxfError as exc:
+            warnings.append(str(exc))
+    if not points:
+        raise DxfError("POLYLINE 缺少 VERTEX 顶点（组码 10/20）")
+    return Entity(
+        index=index,
+        type="POLYLINE",
+        layer=layer,
+        attrs={"points": points, "closed": closed},
+    )
+
+
+def _collect_entities(
+    body: Sequence[tuple[int, str]], scale: float, warnings: list[str]
+) -> list[Entity]:
+    records = _records(body)
+    entities: list[Entity] = []
+    ignored: dict[str, int] = {}
+    index = 0
+    position = 0
+    total = len(records)
+    while position < total:
+        record = records[position]
+        entity_type = record["type"]
+
+        if entity_type == "POLYLINE":
+            position += 1
+            vertices: list[dict] = []
+            while position < total and records[position]["type"] == "VERTEX":
+                vertices.append(records[position])
+                position += 1
+            if position < total and records[position]["type"] == "SEQEND":
+                position += 1
+            entities.append(_build_polyline(record, vertices, index, scale, warnings))
+            index += 1
+            continue
+
+        if entity_type == "INSERT":
+            block = _first(record["attrs"], 2) or "<未命名>"
+            warnings.append(
+                f"INSERT（块引用 {block}）未展开，块内几何未计入特征与材料用量"
+            )
+            position += 1
+            continue
+
+        if entity_type in _SILENT_ENTITY_TYPES:
+            position += 1
+            continue
+
+        if entity_type in _SUPPORTED_ENTITY_TYPES:
+            entity = _build_entity(record, index, scale, warnings)
+            if entity is not None:
+                entities.append(entity)
+                index += 1
+            position += 1
+            continue
+
+        ignored[entity_type] = ignored.get(entity_type, 0) + 1
+        position += 1
+
+    for ignored_type, count in sorted(ignored.items()):
+        warnings.append(f"未支持实体类型 {ignored_type}（{count} 个）已忽略，需人工核对")
+
+    return entities
+
+
+def _resolve_units(header: dict[str, str], warnings: list[str]) -> tuple[str, float]:
+    raw = header.get("$INSUNITS")
+    if raw is None or raw == "":
+        warnings.append("HEADER 缺少 $INSUNITS，按 mm 处理")
+        return "mm", 1.0
+    try:
+        code = int(float(raw))
+    except ValueError as exc:
+        raise DxfError(f"$INSUNITS 不是数值: {raw!r}") from exc
+    if code not in INSUNITS:
+        raise DxfError(f"不支持的 $INSUNITS 取值 {code}（支持: {sorted(INSUNITS)}）")
+    name, scale = INSUNITS[code]
+    if name == "unitless":
+        warnings.append("$INSUNITS=0（无单位），按 mm 处理，请人工核对图纸单位")
+    return name, scale
+
+
+def _resolve_version(header: dict[str, str], warnings: list[str]) -> tuple[str, str]:
+    raw = header.get("$ACADVER", "").strip()
+    if not raw:
+        warnings.append("HEADER 缺少 $ACADVER，按 R2000 兼容解析，请人工核对")
+        return "", "R2000"
+    if raw not in SUPPORTED_VERSIONS:
+        raise DxfError(
+            f"不支持的 DXF 版本 {raw}（支持: "
+            + ", ".join(f"{label}({code})" for code, label in SUPPORTED_VERSIONS.items())
+            + "）"
+        )
+    return raw, SUPPORTED_VERSIONS[raw]
+
+
+def read_dxf(path: str | Path) -> DxfDocument:
+    """读取 ASCII DXF，返回统一按 mm 表达的 :class:`DxfDocument`。"""
+    file_path = Path(path)
+    text = _read_text(file_path)
+    pairs = list(_iter_pairs(text.splitlines()))
+    if not pairs:
+        raise DxfError(f"{file_path.name} 为空或不是 DXF 文件")
+
+    sections = _split_sections(pairs)
+    if "HEADER" not in sections:
+        raise DxfError(f"{file_path.name} 缺少 HEADER 段")
+    if "ENTITIES" not in sections:
+        raise DxfError(f"{file_path.name} 缺少 ENTITIES 段，无法提取几何特征")
+
+    warnings: list[str] = []
+    header = _parse_header(sections["HEADER"])
+    acadver, version = _resolve_version(header, warnings)
+    units, scale = _resolve_units(header, warnings)
+
+    layers: list[str] = []
+    for record in _records(sections.get("TABLES", [])):
+        if record["type"] == "LAYER":
+            name = _first(record["attrs"], 2)
+            if name:
+                layers.append(name)
+
+    entities = _collect_entities(sections["ENTITIES"], scale, warnings)
+    if not entities:
+        raise DxfError(f"{file_path.name} 的 ENTITIES 段未解析到任何支持实体")
+
+    return DxfDocument(
+        source=str(file_path),
+        acadver=acadver,
+        version=version,
+        units=units,
+        unit_scale=scale,
+        layers=sorted(set(layers)),
+        entities=entities,
+        warnings=warnings,
+    )
