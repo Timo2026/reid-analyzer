@@ -3,20 +3,31 @@
 口径（写入报价单 notes，供人工核对）：
 
 * ``cut_length_mm`` = 所有实体长度之和（线段长、弧长、圆周、多段线折线长；闭合多段线含闭合边）
-* ``closed_area_mm2`` = 闭合多段线面积之和（鞋带公式）
-* ``hole_area_mm2`` = 圆面积之和（按“圆为孔”假设）
-* ``net_material_area_mm2`` = ``max(closed_area_mm2 - hole_area_mm2, 0)``
+* ``closed_area_mm2`` = **外轮廓**（按嵌套关系判定的偶数层闭合轮廓）面积之和
+* ``inner_contour_area_mm2`` = 内孔闭合轮廓（奇数层闭合轮廓）面积之和
+* ``hole_area_mm2`` = 圆面积之和 + 内孔闭合轮廓面积
+* ``net_material_area_mm2`` = ``closed_area_mm2 - hole_area_mm2``（下限 0；被夹到 0 时输出 warning）
+
+嵌套规则（奇偶规则）：一条闭合轮廓被另一条面积更大的闭合轮廓包含时，其嵌套深度 +1；
+深度为偶数视为外轮廓（材料面积），深度为奇数视为内孔（扣减）。这样「外轮廓 + 内孔」
+不会把内孔重复累加成材料，"通孔内的小岛"仍计为材料。
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Iterable
 
 from .dxf import DxfDocument, Entity
 
 __all__ = ["EntityFeature", "FeatureSummary", "extract_features"]
+
+CONTOUR_ROLE_OUTER = "outer"
+CONTOUR_ROLE_INNER = "inner"
+
+# 包含关系判定的几何容差（mm）：点落在边界容差内即视为在轮廓内
+_INSIDE_TOLERANCE_MM = 1e-9
 
 
 @dataclass(frozen=True)
@@ -28,6 +39,7 @@ class EntityFeature:
     area_mm2: float
     closed: bool = False
     point_count: int = 0
+    contour_role: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -38,6 +50,7 @@ class EntityFeature:
             "area_mm2": self.area_mm2,
             "closed": self.closed,
             "point_count": self.point_count,
+            "contour_role": self.contour_role,
             "unit": "mm",
         }
 
@@ -51,6 +64,7 @@ class EntityFeature:
             area_mm2=float(payload.get("area_mm2", 0.0)),
             closed=bool(payload.get("closed", False)),
             point_count=int(payload.get("point_count", 0)),
+            contour_role=str(payload.get("contour_role", "")),
         )
 
 
@@ -61,6 +75,7 @@ class FeatureSummary:
     cut_length_mm: float = 0.0
     closed_area_mm2: float = 0.0
     hole_area_mm2: float = 0.0
+    inner_contour_area_mm2: float = 0.0
     net_material_area_mm2: float = 0.0
     bbox_mm: list[float] | None = None
     warnings: list[str] = field(default_factory=list)
@@ -72,6 +87,7 @@ class FeatureSummary:
             "cut_length_mm": self.cut_length_mm,
             "closed_area_mm2": self.closed_area_mm2,
             "hole_area_mm2": self.hole_area_mm2,
+            "inner_contour_area_mm2": self.inner_contour_area_mm2,
             "net_material_area_mm2": self.net_material_area_mm2,
             "bbox_mm": list(self.bbox_mm) if self.bbox_mm else None,
             "warnings": list(self.warnings),
@@ -86,6 +102,7 @@ class FeatureSummary:
             cut_length_mm=float(payload.get("cut_length_mm", 0.0)),
             closed_area_mm2=float(payload.get("closed_area_mm2", 0.0)),
             hole_area_mm2=float(payload.get("hole_area_mm2", 0.0)),
+            inner_contour_area_mm2=float(payload.get("inner_contour_area_mm2", 0.0)),
             net_material_area_mm2=float(payload.get("net_material_area_mm2", 0.0)),
             bbox_mm=[float(value) for value in bbox] if bbox else None,
             warnings=[str(item) for item in payload.get("warnings") or []],
@@ -138,6 +155,100 @@ def _entity_bbox_points(entity: Entity) -> list[tuple[float, float]]:
     if entity.type in ("LWPOLYLINE", "POLYLINE"):
         return list(entity.attrs["points"])
     return []
+
+
+def _polygon_bbox(points: list[tuple[float, float]]) -> tuple[float, float, float, float]:
+    xs = [point[0] for point in points]
+    ys = [point[1] for point in points]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _point_segment_distance(
+    point: tuple[float, float],
+    start: tuple[float, float],
+    end: tuple[float, float],
+) -> float:
+    px, py = point
+    ax, ay = start
+    bx, by = end
+    dx, dy = bx - ax, by - ay
+    length_sq = dx * dx + dy * dy
+    if length_sq == 0.0:
+        return _distance(point, start)
+    t = ((px - ax) * dx + (py - ay) * dy) / length_sq
+    t = max(0.0, min(1.0, t))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _point_in_polygon(
+    point: tuple[float, float], polygon: list[tuple[float, float]]
+) -> bool:
+    """射线法判定点是否在多边形内；落在边界的点同样视为“在内部”。"""
+    x, y = point
+    count = len(polygon)
+    for index in range(count):
+        if _point_segment_distance(point, polygon[index], polygon[(index + 1) % count]) <= (
+            _INSIDE_TOLERANCE_MM
+        ):
+            return True
+    inside = False
+    for index in range(count):
+        x1, y1 = polygon[index]
+        x2, y2 = polygon[(index + 1) % count]
+        if (y1 > y) != (y2 > y):
+            cross_x = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+            if cross_x > x:
+                inside = not inside
+    return inside
+
+
+def _polygon_contains(
+    outer: list[tuple[float, float]], inner: list[tuple[float, float]]
+) -> bool:
+    """``inner`` 是否整体落在 ``outer`` 内（先比包围盒，再逐顶点判定，均不区分方向）。"""
+    ominx, ominy, omaxx, omaxy = _polygon_bbox(outer)
+    iminx, iminy, imaxx, imaxy = _polygon_bbox(inner)
+    if (
+        iminx < ominx - _INSIDE_TOLERANCE_MM
+        or iminy < ominy - _INSIDE_TOLERANCE_MM
+        or imaxx > omaxx + _INSIDE_TOLERANCE_MM
+        or imaxy > omaxy + _INSIDE_TOLERANCE_MM
+    ):
+        return False
+    return all(_point_in_polygon(vertex, outer) for vertex in inner)
+
+
+def _classify_closed_contours(
+    contours: list[tuple[int, list[tuple[float, float]], float]],
+) -> dict[int, str]:
+    """按奇偶规则标注闭合轮廓角色：偶数层 = 外轮廓，奇数层 = 内孔。"""
+    roles: dict[int, str] = {}
+    for entity_index, points, area in contours:
+        depth = 0
+        for other_index, other_points, other_area in contours:
+            if other_index == entity_index or other_area <= area:
+                continue
+            if _polygon_contains(other_points, points):
+                depth += 1
+        roles[entity_index] = CONTOUR_ROLE_OUTER if depth % 2 == 0 else CONTOUR_ROLE_INNER
+    return roles
+
+
+def _closed_contours(entities: Iterable[Entity]) -> list[tuple[int, list[tuple[float, float]], float]]:
+    contours: list[tuple[int, list[tuple[float, float]], float]] = []
+    for entity in entities:
+        if entity.type not in ("LWPOLYLINE", "POLYLINE"):
+            continue
+        if not entity.attrs.get("closed", False):
+            continue
+        points = list(entity.attrs["points"])
+        if len(points) < 3:
+            continue
+        area = _polygon_area(points)
+        if area <= 0.0:
+            continue
+        contours.append((entity.index, points, area))
+    return contours
 
 
 def _entity_feature(entity: Entity) -> EntityFeature:
@@ -196,17 +307,41 @@ def extract_features(doc: DxfDocument) -> FeatureSummary:
     """把 :class:`DxfDocument` 折成可核对的特征清单与派生量。"""
     features = [_entity_feature(entity) for entity in doc.entities]
 
+    contours = _closed_contours(doc.entities)
+    roles = _classify_closed_contours(contours)
+    if roles:
+        features = [
+            replace(feature, contour_role=roles[feature.index])
+            if feature.index in roles
+            else feature
+            for feature in features
+        ]
+
     counts: dict[str, int] = {}
     for feature in features:
         counts[feature.type] = counts.get(feature.type, 0) + 1
 
     cut_length = sum(feature.length_mm for feature in features)
     closed_area = sum(
-        feature.area_mm2
-        for feature in features
-        if feature.closed and feature.type in ("LWPOLYLINE", "POLYLINE")
+        area
+        for entity_index, _points, area in contours
+        if roles.get(entity_index) == CONTOUR_ROLE_OUTER
     )
-    hole_area = sum(feature.area_mm2 for feature in features if feature.type == "CIRCLE")
+    inner_contour_area = sum(
+        area
+        for entity_index, _points, area in contours
+        if roles.get(entity_index) == CONTOUR_ROLE_INNER
+    )
+    hole_area = (
+        sum(feature.area_mm2 for feature in features if feature.type == "CIRCLE")
+        + inner_contour_area
+    )
+
+    warnings = list(doc.warnings)
+    net_area = closed_area - hole_area
+    if net_area <= 0.0:
+        warnings.append(_zero_net_area_warning(closed_area, hole_area))
+        net_area = 0.0
 
     bbox_points: list[tuple[float, float]] = []
     for entity in doc.entities:
@@ -223,7 +358,23 @@ def extract_features(doc: DxfDocument) -> FeatureSummary:
         cut_length_mm=cut_length,
         closed_area_mm2=closed_area,
         hole_area_mm2=hole_area,
-        net_material_area_mm2=max(closed_area - hole_area, 0.0),
+        inner_contour_area_mm2=inner_contour_area,
+        net_material_area_mm2=net_area,
         bbox_mm=bbox,
-        warnings=list(doc.warnings),
+        warnings=warnings,
+    )
+
+
+def _zero_net_area_warning(closed_area: float, hole_area: float) -> str:
+    if closed_area <= 0.0:
+        return (
+            "净材料面积为 0：未检出闭合外轮廓（闭合 LWPOLYLINE/POLYLINE）——"
+            f"外轮廓面积 0.000 mm²、孔洞面积 {hole_area:.3f} mm²；"
+            "板材用量与材料成本将按 0 计。请核对图纸外轮廓是否以 LINE 绘制、"
+            "是否含未展开块引用（INSERT），或单位为 mm 之外的原始单位"
+        )
+    return (
+        f"净材料面积为 0：孔洞面积 {hole_area:.3f} mm² ≥ 外轮廓面积 {closed_area:.3f} mm²，"
+        "已按 0 计（材料用量与材料成本将为 0）。请核对内孔/圆是否重复计数、"
+        "外轮廓是否缺失闭合段"
     )

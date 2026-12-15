@@ -16,7 +16,8 @@ __all__ = ["QUOTE_SCHEMA", "DEFAULT_NOTES", "build_quote", "render_markdown"]
 QUOTE_SCHEMA = "cad_quote/v1"
 
 DEFAULT_NOTES: tuple[str, ...] = (
-    "材料用量按净面积（闭合轮廓面积 − 圆孔面积）计算，圆按孔处理；存在块引用（INSERT）时用量可能偏低。",
+    "材料用量按净面积计算：外轮廓面积（按嵌套奇偶规则区分内外轮廓）− 孔洞面积"
+    "（圆孔 + 内孔闭合轮廓）；净面积为 0 时计入告警；存在块引用（INSERT）时用量可能偏低。",
     "单价与工时定额来自 config/*.json 的占位值，非商务口径；每条成本行的 provenance 指向具体配置键，便于追溯与替换。",
     "PDF 采用内置 Helvetica 字体，正文为英文标签与数值；中文完整口径以 Markdown 版本为准。",
 )
@@ -106,8 +107,9 @@ def render_markdown(quote: dict[str, Any]) -> str:
     lines.append("| 指标 | 数值 |")
     lines.append("|---|---|")
     lines.append(f"| 切割总长度 | {_fmt(features.get('cut_length_mm', 0.0), 3)} mm |")
-    lines.append(f"| 闭合轮廓面积 | {_fmt(features.get('closed_area_mm2', 0.0), 3)} mm² |")
-    lines.append(f"| 圆孔面积 | {_fmt(features.get('hole_area_mm2', 0.0), 3)} mm² |")
+    lines.append(f"| 外轮廓面积 | {_fmt(features.get('closed_area_mm2', 0.0), 3)} mm² |")
+    lines.append(f"| 内孔轮廓面积 | {_fmt(features.get('inner_contour_area_mm2', 0.0), 3)} mm² |")
+    lines.append(f"| 孔洞面积合计 | {_fmt(features.get('hole_area_mm2', 0.0), 3)} mm² |")
     lines.append(f"| 净材料面积 | {_fmt(features.get('net_material_area_mm2', 0.0), 3)} mm² |")
     bbox = features.get("bbox_mm")
     if bbox:
