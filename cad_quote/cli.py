@@ -40,7 +40,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    analyze = subparsers.add_parser("analyze", help="只输出几何特征清单")
+    analyze = subparsers.add_parser(
+        "analyze", help="只输出几何特征清单（统一信封 {files, errors}）"
+    )
     analyze.add_argument("--input", nargs="+", required=True, help="一个或多个 DXF 文件")
     analyze.add_argument("--out", help="特征 JSON 输出路径（缺省打印到标准输出）")
 
@@ -82,12 +84,9 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         }
         payloads.append(payload)
 
-    if errors:
-        payload: dict = {"files": payloads, "errors": errors}
-    elif len(payloads) == 1:
-        payload = payloads[0]
-    else:
-        payload = {"files": payloads}
+    # 统一信封（不再有「单文件成功 = 顶层特征对象 / 含失败 = {files,errors}」两态）：
+    # 调用方不必按成功/失败分支解析，单文件与批量、成功与失败都是同一形状。
+    payload: dict = {"files": payloads, "errors": errors}
 
     if args.out:
         target = Path(args.out)

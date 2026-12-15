@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -21,6 +22,7 @@ from typing import Iterable, Sequence
 from .warnings import (
     WarningEntry,
     degenerate_arc,
+    encoding_non_utf8,
     header_missing_acadver,
     header_missing_insunits,
     insert_not_expanded,
@@ -112,7 +114,44 @@ class DxfDocument:
     warnings: list[WarningEntry] = field(default_factory=list)
 
 
-def _read_text(path: Path) -> str:
+#: ``$DWGCODEPAGE`` → Python 编解码器。DXF 的码页声明是 ASCII 字节，可在解码前直接嗅探。
+_CODEPAGE_ENCODINGS: dict[str, str] = {
+    "UTF-8": "utf-8",
+    "ANSI_932": "shift_jis",
+    "ANSI_936": "gbk",
+    "ANSI_949": "cp949",
+    "ANSI_950": "big5",
+    "ANSI_874": "cp874",
+    "ANSI_1250": "cp1250",
+    "ANSI_1251": "cp1251",
+    "ANSI_1252": "cp1252",
+    "ANSI_1253": "cp1253",
+    "ANSI_1254": "cp1254",
+    "ANSI_1255": "cp1255",
+    "ANSI_1256": "cp1256",
+    "ANSI_1257": "cp1257",
+    "ANSI_1258": "cp1258",
+}
+
+_DWGCODEPAGE_PATTERN = re.compile(
+    rb"\$DWGCODEPAGE[\r\n\s]+3[\r\n\s]+([A-Za-z0-9_\-]+)"
+)
+
+
+def _sniff_codepage(raw: bytes) -> str | None:
+    """从原始字节里读出 ``$DWGCODEPAGE``（码页声明本身是 ASCII，可在解码前读到）。"""
+    match = _DWGCODEPAGE_PATTERN.search(raw)
+    return match.group(1).decode("ascii", "ignore") if match else None
+
+
+def _read_text(path: Path, warnings: list[WarningEntry]) -> str:
+    """按显式顺序解码：UTF-8 → 声明的码页 → GBK → cp1252。
+
+    旧实现的探测顺序是 ``("utf-8-sig", "gbk", "latin-1")``：GBK 排在单字节码页之前，
+    会把 cp1252 的 ``0x92`` 吃成汉字（``OUTLINE`` → ``OUTL钇INE``）且不报错；而 latin-1
+    永不抛错，使末尾的「编码无法识别」分支不可达。现在改用 cp1252 收官（它有未定义字节），
+    失败分支可达；任何非 UTF-8 解码都记 ``encoding_non_utf8`` 告警，不再静默乱码。
+    """
     try:
         raw = path.read_bytes()
     except OSError as exc:
@@ -122,12 +161,30 @@ def _read_text(path: Path) -> str:
             f"{path.name} 是二进制 DXF（{BINARY_MAGIC.decode('ascii')}），"
             "不受支持；请在 CAD 中另存为 ASCII DXF 后重试"
         )
-    for encoding in ("utf-8-sig", "gbk", "latin-1"):
+
+    codepage = _sniff_codepage(raw)
+    candidates: list[tuple[str, str | None]] = [("utf-8-sig", None)]
+    declared = _CODEPAGE_ENCODINGS.get((codepage or "").upper(), None)
+    if declared and declared not in {"utf-8"}:
+        candidates.append((declared, codepage))
+    for fallback in ("gbk", "cp1252"):
+        if fallback not in {encoding for encoding, _ in candidates}:
+            candidates.append((fallback, codepage))
+
+    attempted: list[str] = []
+    for encoding, source in candidates:
         try:
-            return raw.decode(encoding)
-        except UnicodeDecodeError:
+            text = raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            attempted.append(encoding)
             continue
-    raise DxfError(f"{path.name} 文本编码无法识别（已尝试 utf-8 / gbk / latin-1）")
+        if source is not None or encoding not in ("utf-8-sig",):
+            warnings.append(encoding_non_utf8(encoding, source))
+        return text
+    raise DxfError(
+        f"{path.name} 文本编码无法识别（已尝试 {', '.join(attempted)}）："
+        "请在 CAD 中另存为 UTF-8 或 ASCII DXF 后重试"
+    )
 
 
 def _iter_pairs(lines: Iterable[str]) -> Iterable[tuple[int, str]]:
@@ -461,7 +518,8 @@ def _resolve_version(header: dict[str, str], warnings: list[WarningEntry]) -> tu
 def read_dxf(path: str | Path) -> DxfDocument:
     """读取 ASCII DXF，返回统一按 mm 表达的 :class:`DxfDocument`。"""
     file_path = Path(path)
-    text = _read_text(file_path)
+    warnings: list[WarningEntry] = []
+    text = _read_text(file_path, warnings)
     pairs = list(_iter_pairs(text.splitlines()))
     if not pairs:
         raise DxfError(f"{file_path.name} 为空或不是 DXF 文件")
@@ -472,7 +530,6 @@ def read_dxf(path: str | Path) -> DxfDocument:
     if "ENTITIES" not in sections:
         raise DxfError(f"{file_path.name} 缺少 ENTITIES 段，无法提取几何特征")
 
-    warnings: list[WarningEntry] = []
     header = _parse_header(sections["HEADER"])
     acadver, version = _resolve_version(header, warnings)
     units, scale = _resolve_units(header, warnings)

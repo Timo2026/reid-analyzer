@@ -19,6 +19,7 @@ from typing import Any
 __all__ = [
     "WarningEntry",
     "degenerate_arc",
+    "encoding_non_utf8",
     "header_missing_acadver",
     "header_missing_insunits",
     "insert_not_expanded",
@@ -41,6 +42,7 @@ CODE_INSERT_NOT_EXPANDED = "insert_not_expanded"
 CODE_UNSUPPORTED_ENTITIES = "unsupported_entities"
 CODE_HEADER_MISSING_INSUNITS = "header_missing_insunits"
 CODE_UNITS_UNITLESS = "units_unitless"
+CODE_ENCODING_NON_UTF8 = "encoding_non_utf8"
 CODE_HEADER_MISSING_ACADVER = "header_missing_acadver"
 CODE_ZERO_NET_AREA_NO_OUTER = "zero_net_area_no_outer_contour"
 CODE_ZERO_NET_AREA_HOLES_EXCEED = "zero_net_area_holes_exceed_outer"
@@ -160,6 +162,23 @@ def units_unitless() -> WarningEntry:
         code=CODE_UNITS_UNITLESS,
         message="$INSUNITS=0（无单位），按 mm 处理，请人工核对图纸单位",
         message_en="$INSUNITS=0 (unitless); the drawing is treated as mm, please verify the units.",
+    )
+
+
+def encoding_non_utf8(encoding: str, codepage: str | None) -> WarningEntry:
+    source_zh = f"来自 $DWGCODEPAGE={codepage}" if codepage else "未声明 $DWGCODEPAGE"
+    source_en = f"from $DWGCODEPAGE={codepage}" if codepage else "no $DWGCODEPAGE declared"
+    return WarningEntry(
+        code=CODE_ENCODING_NON_UTF8,
+        message=(
+            f"图纸不是 UTF-8 编码：按 {encoding} 解码（{source_zh}）；"
+            "非 ASCII 的图层名/块名可能出现乱码，建议在 CAD 中另存为 UTF-8 DXF 后复核"
+        ),
+        message_en=(
+            f"The drawing is not UTF-8: it was decoded as {encoding} ({source_en}). "
+            "Non-ASCII layer/block names may be garbled; re-save the drawing as a UTF-8 DXF "
+            "and verify."
+        ),
     )
 
 
