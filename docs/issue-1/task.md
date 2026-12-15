@@ -38,7 +38,7 @@
 
 ## S5 · 复评整改（PR #2 复评）
 
-- [x] Required：币种口径统一——读取 `config/materials.json` / `config/labor_rates.json` 的 `currency`，币种下沉到计价层，`build_quote` 统一回写 `material.currency` / `labor[].currency` / `formula`；补非 CNY 一致性用例（`tests/test_costing.py`、`tests/test_labor.py`、`tests/test_quote.py`、`tests/test_policy.py`）
+- [x] Required：币种口径统一（fail-closed）——读取 `config/materials.json` / `config/labor_rates.json` 的 `currency` 作为**单价所在币种**下沉计价层（行 `currency` + `currency_provenance`），`build_quote` 校验行币种与 `totals.currency` 一致；不一致抛 `ConfigError`（无汇率换算，不静默改写行币种/`formula`）；补非 CNY 与失配用例（`tests/test_costing.py`、`tests/test_labor.py`、`tests/test_quote.py`、`tests/test_policy.py`）
 - [x] Optional：圆参与嵌套奇偶判定，内孔内圆计为材料岛、不再重复扣减（`tests/test_features.py`）
 - [x] Optional：净面积为 0 的告警区分板材/型材口径（板材按净面积、型材按切割长度不受影响）
 - [x] Optional：PDF 备注渲染 `notes_en` 英文版，动态中文备注不再降级为成片 `?`（`tests/test_pdf.py`）

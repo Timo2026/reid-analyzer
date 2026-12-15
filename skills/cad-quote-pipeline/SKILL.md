@@ -59,7 +59,9 @@ python3 -m cad_quote.cli quote --input examples/sample_plate.dxf --out out/ \
 
 替换方式：直接改这三份 JSON，或在 CLI 用 `--materials-config` / `--labor-config` / `--policy-config` 指向其它文件；**代码内不硬编码商务数值**（函数签名默认值为 `None`，运行时回落配置）。
 
-覆盖优先级：CLI 显式参数（`--scrap-rate` / `--tax-rate` / `--currency` / `--part-count`）> `--policy-config` 指定的报价级配置 > 仓库默认 `config/quote_policy.json`。出处写进报价单：`material.scrap_rate_provenance`、`totals.tax_rate_provenance`。
+覆盖优先级：CLI 显式参数（`--scrap-rate` / `--tax-rate` / `--currency` / `--part-count`）> `--policy-config` 指定的报价级配置 > 仓库默认 `config/quote_policy.json`。出处写进报价单：`material.scrap_rate_provenance`、`totals.tax_rate_provenance`、`totals.currency_provenance`。
+
+币种是 fail-closed 的：`config/materials.json#currency` / `config/labor_rates.json#currency` 是单价所在币种，`--currency` 只用于确认/指定与单价表一致的展示币种；不一致（无汇率换算）直接 `ConfigError`，不会把金额改标币种。换币种请换单价表/配置。
 
 ## 编排与 hermes 子代理接入
 

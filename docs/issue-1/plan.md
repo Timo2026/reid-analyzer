@@ -83,7 +83,14 @@ class StageExecutor(Protocol):
 
 `cad_quote/pdf.py` 手写 PDF 1.4 结构（Catalog / Pages / Page / Font / ContentStream + xref），A4 595×842pt，内置 Helvetica。
 
-已知限制（写入 SKILL.md 与报价单 notes）：Helvetica 无中文字形，PDF 正文使用英文标签 + 实数 + 物料编码；中文全量口径见 Markdown 版本。`build_quote` 产出 `notes_en`（默认口径英文版），PDF 备注优先渲染它；动态中文告警/用户备注只保留可读 ASCII 片段，其余汇总为一行「see the Markdown quote」，避免成片 `?`。当前接口为 `render_pdf(quote, path)`（**未预留 `font_path` 参数**）；中文模板/字体接入时按需扩展签名或新增 `render_pdf_cjk`，不假装接口已就绪。
+已知限制（写入 SKILL.md 与报价单 notes）：Helvetica 无中文字形，PDF 正文使用英文标签 + 实数 + 物料编码；中文全量口径见 Markdown 版本。
+
+备注按**语义分区**渲染（不做位置切片、不把中文压成 ASCII 残片）：
+
+* `notes_en`：默认口径英文 + 每条告警的 `message_en`（告警带稳定 `code`，英文模板集中在 `cad_quote/warnings.py`），PDF 逐条渲染；
+* `notes_localized`：只有中文的备注（调用方 `extra_notes` + 无英文模板的历史告警），PDF 不逐条渲染，只在末尾汇总一行「N localized note(s) omitted … see the Markdown quote」。
+
+理由是中文若按 ASCII 过滤只剩 mm 数值与实体类型名（整改前实测 `- 0 LWPOLYLINE/POLYLINE 0.000 mm`），读者无法判断告警内容——零净面积这类「防静默 0 成本」告警在 PDF 侧必须可读。当前接口为 `render_pdf(quote, path)`（**未预留 `font_path` 参数**）；中文模板/字体接入时按需扩展签名或新增 `render_pdf_cjk`，不假装接口已就绪。
 
 ### 2.7 报价级配置（损耗率 / 税率外置）
 
@@ -99,7 +106,10 @@ class StageExecutor(Protocol):
 - 函数签名默认值一律为 `None`（`compute_material_cost` / `build_quote` / `process_file` / `run_batch` / `InlineStageExecutor`），`None` → 回落配置
 - 覆盖优先级：CLI 显式参数 > `--policy-config` 指定配置 > 仓库默认配置
 - 出处落库：`material.scrap_rate_provenance`、`totals.tax_rate_provenance`（配置来源写 `config/quote_policy.json#scrap_rate|#tax_rate`，入参覆盖写「调用方入参」）
-- **币种口径统一**：`config/materials.json#currency` 与 `config/labor_rates.json#currency` 被读取到 `MaterialSpec.currency` / `ProcessSpec.currency`；报价币种优先级 CLI `--currency` > `quote_policy.json#currency` > 计价层配置币种。`totals.currency` 为整张报价单唯一币种，`build_quote` 统一回写 `material.currency`、`labor[].currency` 与 `formula` 文案，杜绝同一报价单混币种（无汇率换算，按该币种口径计价）。
+- **币种口径统一（fail-closed，无静默改写）**：
+  - 计价层：`config/materials.json#currency` / `config/labor_rates.json#currency` 是**单价所在币种**，读到 `MaterialSpec.currency` / `ProcessSpec.currency`；成本行的 `currency` 缺省即取它，出处写 `currency_provenance`（`config/materials.json#currency` / `config/labor_rates.json#currency`）。报价级配置的 `currency` **不覆盖**单价币种（单价表与展示币种是两个口径）。
+  - 报价层：`totals.currency` 是整张报价单唯一币种，优先级 CLI `--currency` > `quote_policy.json#currency`；`currency_provenance` 写明来源。
+  - 一致性：本工具不含汇率换算，任一行币种与 `totals.currency` 不一致即 `ConfigError`（不再回写 `formula` 文案）——否则「USD 单价算出的 14.08」会被标注成 CNY 出单。要换币种就换单价表/配置，而不是改标签。
 
 ## 3. 数据契约
 
@@ -112,10 +122,10 @@ class StageExecutor(Protocol):
 | `cut_length_mm` | 总切割长度（线 + 弧 + 圆周 + 多段线折线长） |
 | `closed_area_mm2` | **外轮廓**（嵌套深度为偶数的闭合轮廓）面积之和 |
 | `inner_contour_area_mm2` | 内孔闭合轮廓（嵌套深度为奇数）面积之和 |
-| `hole_area_mm2` | 圆面积之和 + 内孔轮廓面积之和 |
+| `hole_area_mm2` | 圆面积之和（**排除材料岛圆**：被偶数个嵌套轮廓包含的圆按材料计，不再扣减）+ 内孔轮廓面积之和 |
 | `net_material_area_mm2` | `closed_area − hole_area`，下限 0；被夹到 0 时写 `warnings` |
 | `bbox_mm` | 包围盒 `[minx, miny, maxx, maxy]` |
-| `warnings` | 未支持实体 / 异常几何提示 |
+| `warnings` | 结构化告警数组，元素为 `{code, message, message_en}`：`code` 稳定标识（如 `zero_net_area_no_outer_contour` / `insert_not_expanded`），`message` 中文（进 Markdown 与 `notes`），`message_en` 英文（进 `notes_en` 与 PDF）；`from_dict` 兼容历史纯文本告警 |
 
 ### 3.2 报价单（`schema: cad_quote/v1`）
 
@@ -124,15 +134,24 @@ class StageExecutor(Protocol):
   "schema": "cad_quote/v1",
   "source": {"path": "...", "dxf_version": "R2000", "units": "mm"},
   "features": {"counts": {...}, "cut_length_mm": 0.0, ...},
-  "material": {"material_id": "...", "usage_quantity": 0.0, "usage_unit": "kg",
+  "material": {"material_id": "...", "material_name": "...", "material_name_en": "...",
+                "usage_quantity": 0.0, "usage_unit": "kg",
                 "scrap_rate": 0.15, "scrap_rate_provenance": "config/quote_policy.json#scrap_rate",
-                "unit_price": 0.0, "amount": 0.0, "formula": "...", "provenance": "..."},
-  "labor": [{"process_id": "...", "quantity": 0.0, "norm_hours_per_unit": 0.0,
-             "hours": 0.0, "hourly_rate": 0.0, "amount": 0.0, "formula": "...", "provenance": "..."}],
+                "unit_price": 0.0, "price_unit": "kg", "amount": 0.0,
+                "currency": "CNY", "currency_provenance": "config/materials.json#currency",
+                "formula": "...", "provenance": "..."},
+  "labor": [{"process_id": "...", "process_name": "...", "process_name_en": "...",
+             "quantity": 0.0, "quantity_unit": "m", "norm_hours_per_unit": 0.0,
+             "hours": 0.0, "hourly_rate": 0.0, "amount": 0.0,
+             "currency": "CNY", "currency_provenance": "config/labor_rates.json#currency",
+             "formula": "...", "provenance": "..."}],
   "totals": {"material_cost": 0.0, "labor_cost": 0.0, "subtotal": 0.0,
              "tax_rate": 0.13, "tax_rate_provenance": "config/quote_policy.json#tax_rate",
-             "tax": 0.0, "total": 0.0, "currency": "CNY"},
-  "notes": ["..."],
+             "tax": 0.0, "total": 0.0, "currency": "CNY",
+             "currency_provenance": "config/quote_policy.json#currency"},
+  "notes": ["中文备注（默认口径 + 告警 message + extra_notes）", "..."],
+  "notes_en": ["English notes (defaults + warning message_en)", "..."],
+  "notes_localized": ["只有中文、PDF 不逐条渲染的备注（extra_notes 等）", "..."],
   "generated_at": "ISO-8601"
 }
 ```
