@@ -6,9 +6,11 @@ JSON 可序列化字典，便于替换为跨进程/远程子代理实现）：
 * ``features``：``{"path": str}`` → ``{"features": <FeatureSummary dict>,
   "source": {"path", "file_name", "dxf_version", "units"}}``
 * ``material_cost``：``{"path": str, "features": <dict>, "material_id": str,
-  "scrap_rate": float}`` → ``{"line": <材料成本行 dict>}``
-* ``labor``：``{"path": str, "features": <dict>, "part_count": float}`` →
-  ``{"lines": [<工时行 dict>]}``
+  "scrap_rate": float(可选)}`` → ``{"line": <材料成本行 dict>}``。
+  ``scrap_rate`` 缺省表示「按报价级配置」，此时执行器负责回落到
+  ``config/quote_policy.json``，并把配置出处写进成本行
+* ``labor``：``{"path": str, "features": <dict>, "part_count": float(可选)}`` →
+  ``{"lines": [<工时行 dict>]}``（``part_count`` 缺省表示按报价级配置 / 执行器默认件数）
 
 默认实现 :class:`InlineStageExecutor` 在进程内执行；批量按文件并发（线程池）。
 接入外部 hermes 子代理时，实现同协议并通过 ``run_batch(..., stage_executor=...)``
@@ -90,6 +92,9 @@ class InlineStageExecutor:
             _, labor_path = default_config_paths()
             processes = load_processes(labor_path)
         self.material_id = material_id
+        # 显式入参与「取配置」区分开：只有取配置时才把 policy 传给计价层，
+        # 否则报价单里的口径出处会退化成「调用方入参」，丢掉配置可追溯性
+        self._explicit_scrap_rate = scrap_rate
         self.scrap_rate = resolved.scrap_rate if scrap_rate is None else scrap_rate
         self.part_count = resolved.part_count if part_count is None else part_count
         self.policy = resolved
@@ -122,18 +127,22 @@ class InlineStageExecutor:
             if not material_id:
                 raise ValueError("material_cost 阶段缺少 material_id")
             spec = resolve_material(self._materials_map(), material_id)
-            line = compute_material_cost(
-                features, spec, scrap_rate=float(payload.get("scrap_rate", self.scrap_rate))
-            )
+            payload_rate = payload.get("scrap_rate")
+            if payload_rate is not None:
+                line = compute_material_cost(features, spec, scrap_rate=float(payload_rate))
+            elif self._explicit_scrap_rate is not None:
+                line = compute_material_cost(
+                    features, spec, scrap_rate=float(self._explicit_scrap_rate)
+                )
+            else:
+                line = compute_material_cost(features, spec, policy=self.policy)
             return {"line": line}
 
         if stage == "labor":
             features = FeatureSummary.from_dict(payload["features"])
-            lines = compute_labor_cost(
-                features,
-                self._process_list(),
-                part_count=float(payload.get("part_count", self.part_count)),
-            )
+            payload_part_count = payload.get("part_count")
+            part_count = self.part_count if payload_part_count is None else float(payload_part_count)
+            lines = compute_labor_cost(features, self._process_list(), part_count=part_count)
             return {"lines": lines}
 
         raise ValueError(f"未知阶段: {stage}（支持 features / material_cost / labor）")
@@ -154,29 +163,29 @@ def _quote_from_features(
     feature_payload: dict,
     source: dict,
     material_id: str,
-    scrap_rate: float,
+    scrap_rate: float | None,
     tax_rate: float | None,
     currency: str | None,
-    part_count: float,
+    part_count: float | None,
     generated_at: str | None,
     extra_notes: Iterable[str] | None,
     policy: QuotePolicy | None = None,
 ) -> dict[str, Any]:
-    material_result = executor.run_stage(
-        "material_cost",
-        {
-            "path": str(path),
-            "features": feature_payload,
-            "material_id": material_id,
-            "scrap_rate": scrap_rate,
-        },
-    )
+    material_payload: dict[str, Any] = {
+        "path": str(path),
+        "features": feature_payload,
+        "material_id": material_id,
+    }
+    if scrap_rate is not None:
+        # 只在调用方显式给口径时才下发，否则由执行器按配置解析（保留配置出处）
+        material_payload["scrap_rate"] = scrap_rate
+    material_result = executor.run_stage("material_cost", material_payload)
     if not isinstance(material_result, dict) or "line" not in material_result:
         raise ValueError(f"material_cost 阶段返回缺少 line 字段: {material_result!r}")
-    labor_result = executor.run_stage(
-        "labor",
-        {"path": str(path), "features": feature_payload, "part_count": part_count},
-    )
+    labor_payload: dict[str, Any] = {"path": str(path), "features": feature_payload}
+    if part_count is not None:
+        labor_payload["part_count"] = part_count
+    labor_result = executor.run_stage("labor", labor_payload)
     if not isinstance(labor_result, dict) or "lines" not in labor_result:
         raise ValueError(f"labor 阶段返回缺少 lines 字段: {labor_result!r}")
     return build_quote(
@@ -228,10 +237,10 @@ def process_file(
         feature_payload=feature_payload,
         source=source,
         material_id=material_id,
-        scrap_rate=resolved.scrap_rate if scrap_rate is None else scrap_rate,
+        scrap_rate=scrap_rate,
         tax_rate=tax_rate,
         currency=currency,
-        part_count=resolved.part_count if part_count is None else part_count,
+        part_count=part_count,
         generated_at=generated_at,
         extra_notes=extra_notes,
         policy=resolved,
@@ -282,8 +291,8 @@ def run_batch(
 
     executor = stage_executor or InlineStageExecutor(
         material_id=material_id,
-        scrap_rate=effective_scrap_rate,
-        part_count=effective_part_count,
+        scrap_rate=scrap_rate,
+        part_count=part_count,
         materials=materials_map,
         processes=process_list,
         policy=resolved_policy,
@@ -315,10 +324,10 @@ def run_batch(
                 feature_payload=feature_payload,
                 source=sources[index] or {"path": str(target), "file_name": target.name},
                 material_id=material_id,
-                scrap_rate=effective_scrap_rate,
+                scrap_rate=scrap_rate,
                 tax_rate=tax_rate,
                 currency=currency,
-                part_count=effective_part_count,
+                part_count=part_count,
                 generated_at=generated_at,
                 extra_notes=extra_notes,
                 policy=resolved_policy,

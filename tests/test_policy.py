@@ -197,6 +197,9 @@ class PolicyDrivenOrchestratorTest(unittest.TestCase):
         quote = result["quotes"][0]
         self.assertAlmostEqual(quote["material"]["scrap_rate"], policy.scrap_rate)
         self.assertAlmostEqual(quote["totals"]["tax_rate"], policy.tax_rate)
+        # 走阶段编排时也要保留「口径来自配置」的出处，不能退化成「调用方入参」
+        self.assertIn("quote_policy.json#scrap_rate", quote["material"]["scrap_rate_provenance"])
+        self.assertIn("quote_policy.json#tax_rate", quote["totals"]["tax_rate_provenance"])
 
     def test_run_batch_explicit_overrides_win(self) -> None:
         from cad_quote.orchestrator import run_batch
