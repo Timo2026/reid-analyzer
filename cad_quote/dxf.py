@@ -60,6 +60,7 @@ INSUNITS: dict[int, tuple[str, float]] = {
 }
 
 _SUPPORTED_ENTITY_TYPES = ("LINE", "CIRCLE", "ARC", "LWPOLYLINE", "POLYLINE")
+_ANGLE_TOLERANCE_DEG = 1e-9
 _SILENT_ENTITY_TYPES = ("SEQEND", "VERTEX", "ENDBLK", "BLOCK")
 
 
@@ -206,6 +207,17 @@ def _require_number(
         raise DxfError(f"{entity_type} 的 {what} 不是数值: {raw!r}") from exc
 
 
+def _is_nonzero_number(value: str) -> bool:
+    """组码值是否表示非零实数（``0`` / ``0.0`` / ``0.00`` / ``0e0`` 均视为零）。"""
+    text = value.strip()
+    if not text:
+        return False
+    try:
+        return abs(float(text)) > 0.0
+    except ValueError:
+        return False
+
+
 def _points_from_attrs(
     attrs: Sequence[tuple[int, str]], entity_type: str, scale: float
 ) -> list[tuple[float, float]]:
@@ -272,8 +284,14 @@ def _build_entity(
         if radius <= 0:
             raise DxfError(f"ARC 半径必须为正数，实际 {radius}")
         sweep = (end - start) % 360.0
-        if math.isclose(sweep, 0.0, abs_tol=1e-9):
-            sweep = 360.0
+        if math.isclose(sweep, 0.0, abs_tol=_ANGLE_TOLERANCE_DEG):
+            # 起止角相同 = 退化圆弧（长度 0），不得扩成 360° 整圆：
+            # 否则会虚增切割长度，进而抬高切割/焊接等按米计量的工时与成本
+            sweep = 0.0
+            warnings.append(
+                f"ARC（第 {index} 个实体）起止角相同（start=end={start:g}°）："
+                "按退化圆弧处理（弧长 0），请核对原始图纸角度"
+            )
         return Entity(
             index=index,
             type=entity_type,
@@ -290,7 +308,7 @@ def _build_entity(
     if entity_type == "LWPOLYLINE":
         flags = _first(attrs, 70)
         closed = bool(int(float(flags)) & 1) if flags else False
-        if any(code == 42 and value.strip() not in ("", "0.0", "0") for code, value in attrs):
+        if any(code == 42 and _is_nonzero_number(value) for code, value in attrs):
             warnings.append(
                 f"LWPOLYLINE（第 {index} 个实体）含 bulge 圆弧段，"
                 "长度按弦长近似计算，偏差需人工核对"
