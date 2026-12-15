@@ -1,0 +1,171 @@
+"""报价单汇总：把特征、材料成本与工时汇总为结构化报价单（JSON / Markdown）。
+
+schema 固定 ``cad_quote/v1``；合计口径：``小计 = 材料成本 + 人工成本``，
+``税额 = 小计 × 税率``，``总价 = 小计 + 税额``。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Iterable, Sequence
+
+from .features import FeatureSummary
+
+__all__ = ["QUOTE_SCHEMA", "DEFAULT_NOTES", "build_quote", "render_markdown"]
+
+QUOTE_SCHEMA = "cad_quote/v1"
+
+DEFAULT_NOTES: tuple[str, ...] = (
+    "材料用量按净面积（闭合轮廓面积 − 圆孔面积）计算，圆按孔处理；存在块引用（INSERT）时用量可能偏低。",
+    "单价与工时定额来自 config/*.json 的占位值，非商务口径；每条成本行的 provenance 指向具体配置键，便于追溯与替换。",
+    "PDF 采用内置 Helvetica 字体，正文为英文标签与数值；中文完整口径以 Markdown 版本为准。",
+)
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def build_quote(
+    *,
+    source: dict[str, Any],
+    features: FeatureSummary,
+    material: dict[str, Any],
+    labor: Sequence[dict[str, Any]],
+    tax_rate: float = 0.13,
+    currency: str = "CNY",
+    generated_at: str | None = None,
+    extra_notes: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """汇总出 ``cad_quote/v1`` 报价单字典。"""
+    if tax_rate < 0:
+        raise ValueError(f"税率（tax_rate）不得为负数，实际 {tax_rate}")
+    if not currency:
+        raise ValueError("currency 不能为空")
+
+    material_cost = float(material["amount"])
+    labor_cost = float(sum(line["amount"] for line in labor))
+    subtotal = material_cost + labor_cost
+    tax = subtotal * tax_rate
+    total = subtotal + tax
+
+    notes = list(DEFAULT_NOTES)
+    notes.extend(features.warnings)
+    notes.extend(extra_notes or [])
+
+    return {
+        "schema": QUOTE_SCHEMA,
+        "source": dict(source),
+        "features": features.as_dict(),
+        "material": dict(material),
+        "labor": [dict(line) for line in labor],
+        "totals": {
+            "material_cost": material_cost,
+            "labor_cost": labor_cost,
+            "subtotal": subtotal,
+            "tax_rate": tax_rate,
+            "tax": tax,
+            "total": total,
+            "currency": currency,
+        },
+        "notes": notes,
+        "generated_at": generated_at or _iso_now(),
+    }
+
+
+def _fmt(value: float, digits: int = 2) -> str:
+    return f"{value:.{digits}f}"
+
+
+def render_markdown(quote: dict[str, Any]) -> str:
+    """渲染为中文 Markdown（权威可读版本）。"""
+    source = quote["source"]
+    features = quote["features"]
+    material = quote["material"]
+    totals = quote["totals"]
+    lines: list[str] = []
+
+    lines.append(f"# 报价单 — {source.get('file_name', source.get('path', '未命名图纸'))}")
+    lines.append("")
+    lines.append("| 项目 | 值 |")
+    lines.append("|---|---|")
+    lines.append(f"| 图纸文件 | `{source.get('path', '-')}` |")
+    lines.append(f"| DXF 版本 | {source.get('dxf_version', '-')} |")
+    lines.append(f"| 图纸单位 | {source.get('units', '-')} |")
+    lines.append(f"| 生成时间 | {quote.get('generated_at', '-')} |")
+    lines.append(f"| 报价 schema | {quote.get('schema', '-')} |")
+    lines.append("")
+
+    lines.append("## 特征摘要")
+    lines.append("")
+    lines.append("| 实体类型 | 数量 |")
+    lines.append("|---|---|")
+    for entity_type, count in sorted(features.get("counts", {}).items()):
+        lines.append(f"| {entity_type} | {count} |")
+    lines.append("")
+    lines.append("| 指标 | 数值 |")
+    lines.append("|---|---|")
+    lines.append(f"| 切割总长度 | {_fmt(features.get('cut_length_mm', 0.0), 3)} mm |")
+    lines.append(f"| 闭合轮廓面积 | {_fmt(features.get('closed_area_mm2', 0.0), 3)} mm² |")
+    lines.append(f"| 圆孔面积 | {_fmt(features.get('hole_area_mm2', 0.0), 3)} mm² |")
+    lines.append(f"| 净材料面积 | {_fmt(features.get('net_material_area_mm2', 0.0), 3)} mm² |")
+    bbox = features.get("bbox_mm")
+    if bbox:
+        lines.append(
+            f"| 包围盒 | {_fmt(bbox[0], 2)}, {_fmt(bbox[1], 2)} → "
+            f"{_fmt(bbox[2], 2)}, {_fmt(bbox[3], 2)} mm |"
+        )
+    lines.append("")
+
+    lines.append("## 材料成本")
+    lines.append("")
+    lines.append("| 材料 | 用量 | 单价 | 金额 | 计算过程 | 出处 |")
+    lines.append("|---|---|---|---|---|---|")
+    lines.append(
+        f"| {material.get('material_name', material.get('material_id', '-'))} "
+        f"(`{material.get('material_id', '-')}`) "
+        f"| {_fmt(material.get('usage_quantity', 0.0), 6)} kg "
+        f"| {_fmt(material.get('unit_price', 0.0))} {totals.get('currency', 'CNY')}/"
+        f"{material.get('price_unit', 'kg')} "
+        f"| {_fmt(material.get('amount', 0.0))} {totals.get('currency', 'CNY')} "
+        f"| {material.get('formula', '-')} "
+        f"| `{material.get('provenance', '-')}` |"
+    )
+    lines.append("")
+
+    lines.append("## 工时")
+    lines.append("")
+    lines.append("| 工序 | 工程量 | 定额 | 工时 (h) | 时薪 | 金额 | 计算过程 | 出处 |")
+    lines.append("|---|---|---|---|---|---|---|---|")
+    for line in quote.get("labor", []):
+        lines.append(
+            f"| {line.get('process_name', line.get('process_id', '-'))} "
+            f"| {_fmt(line.get('quantity', 0.0), 3)} {line.get('quantity_unit', '')} "
+            f"| {_fmt(line.get('norm_hours_per_unit', 0.0), 4)} h/{line.get('quantity_unit', '')} "
+            f"| {_fmt(line.get('hours', 0.0), 4)} "
+            f"| {_fmt(line.get('hourly_rate', 0.0))} {totals.get('currency', 'CNY')}/h "
+            f"| {_fmt(line.get('amount', 0.0))} {totals.get('currency', 'CNY')} "
+            f"| {line.get('formula', '-')} "
+            f"| `{line.get('provenance', '-')}` |"
+        )
+    lines.append("")
+
+    currency = totals.get("currency", "CNY")
+    lines.append("## 汇总")
+    lines.append("")
+    lines.append(f"| 项目 | 金额 ({currency}) |")
+    lines.append("|---|---|")
+    lines.append(f"| 材料成本 | {_fmt(totals['material_cost'])} |")
+    lines.append(f"| 人工成本 | {_fmt(totals['labor_cost'])} |")
+    lines.append(f"| 小计 | {_fmt(totals['subtotal'])} |")
+    lines.append(f"| 税额（税率 {_fmt(totals['tax_rate'], 2)}） | {_fmt(totals['tax'])} |")
+    lines.append(f"| **总价** | **{_fmt(totals['total'])}** |")
+    lines.append("")
+
+    lines.append("## 备注")
+    lines.append("")
+    for note in quote.get("notes", []):
+        lines.append(f"- {note}")
+    lines.append("")
+
+    return "\n".join(lines)

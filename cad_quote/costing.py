@@ -133,7 +133,7 @@ def compute_material_cost(
 
     amount = usage * spec.unit_price
     formula += (
-        f"；材料成本 = {_format_kg(usage)} kg × {spec.unit_price:.2f} {spec.price_unit} "
+        f"；材料成本 = {_format_kg(usage)} kg × {spec.unit_price:.2f} CNY/{spec.price_unit} "
         f"= {amount:.2f} CNY"
     )
 
