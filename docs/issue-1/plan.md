@@ -49,9 +49,11 @@ from cad_quote.dxf import read_dxf      # (path) -> DxfDocument
   被另一条面积更大的闭合轮廓包含时嵌套深度 +1；深度为偶数 = 外轮廓（计材料面积），
   深度为奇数 = 内孔（扣减，不累加成材料）。孔洞面积 = 圆面积之和 + 内孔轮廓面积之和。
   这样「闭合多段线画的内孔」不会被重复累加，通孔内的小岛仍计为材料。
-- 假设 CIRCLE 为孔，写入报价单 `notes` 供人工核对；**净面积被夹到 0 时输出 warning**
-  （分两种：未检出闭合外轮廓、孔洞面积 ≥ 外轮廓面积），并随 `features.warnings` 进入
-  报价单 `notes`，避免 0 材料成本静默出单。
+- 圆同样参与嵌套判定：默认视为孔；仅当圆被**偶数个（且至少一个）**闭合轮廓包含
+  （即位于内孔之内，属材料岛）时，计入外轮廓面积、不再从孔洞面积重复扣减。
+- **净面积被夹到 0 时输出 warning**（分两种：未检出闭合外轮廓、孔洞面积 ≥ 外轮廓面积），
+  告警同时说明「板材按净面积计的用量/成本为 0；型材按切割长度计量，不受净面积影响」，
+  并随 `features.warnings` 进入报价单 `notes`，避免 0 材料成本静默出单。
 
 每条成本行带 `formula`（含实际数字）与 `provenance`（配置键路径），满足「计算过程可追溯」。
 
@@ -81,7 +83,7 @@ class StageExecutor(Protocol):
 
 `cad_quote/pdf.py` 手写 PDF 1.4 结构（Catalog / Pages / Page / Font / ContentStream + xref），A4 595×842pt，内置 Helvetica。
 
-已知限制（写入 SKILL.md 与报价单 notes）：Helvetica 无中文字形，PDF 正文使用英文标签 + 实数 + 物料编码；中文全量口径见 Markdown 版本。当前接口为 `render_pdf(quote, path)`（**未预留 `font_path` 参数**）；中文模板/字体接入时按需扩展签名或新增 `render_pdf_cjk`，不假装接口已就绪。
+已知限制（写入 SKILL.md 与报价单 notes）：Helvetica 无中文字形，PDF 正文使用英文标签 + 实数 + 物料编码；中文全量口径见 Markdown 版本。`build_quote` 产出 `notes_en`（默认口径英文版），PDF 备注优先渲染它；动态中文告警/用户备注只保留可读 ASCII 片段，其余汇总为一行「see the Markdown quote」，避免成片 `?`。当前接口为 `render_pdf(quote, path)`（**未预留 `font_path` 参数**）；中文模板/字体接入时按需扩展签名或新增 `render_pdf_cjk`，不假装接口已就绪。
 
 ### 2.7 报价级配置（损耗率 / 税率外置）
 
@@ -97,6 +99,7 @@ class StageExecutor(Protocol):
 - 函数签名默认值一律为 `None`（`compute_material_cost` / `build_quote` / `process_file` / `run_batch` / `InlineStageExecutor`），`None` → 回落配置
 - 覆盖优先级：CLI 显式参数 > `--policy-config` 指定配置 > 仓库默认配置
 - 出处落库：`material.scrap_rate_provenance`、`totals.tax_rate_provenance`（配置来源写 `config/quote_policy.json#scrap_rate|#tax_rate`，入参覆盖写「调用方入参」）
+- **币种口径统一**：`config/materials.json#currency` 与 `config/labor_rates.json#currency` 被读取到 `MaterialSpec.currency` / `ProcessSpec.currency`；报价币种优先级 CLI `--currency` > `quote_policy.json#currency` > 计价层配置币种。`totals.currency` 为整张报价单唯一币种，`build_quote` 统一回写 `material.currency`、`labor[].currency` 与 `formula` 文案，杜绝同一报价单混币种（无汇率换算，按该币种口径计价）。
 
 ## 3. 数据契约
 

@@ -36,6 +36,13 @@
 - [x] Nit：bulge 零值改浮点判定（`0.00` 不再误报）
 - [x] 文档：`docs/issue-1/plan.md` 三处与实现不一致已订正（工程量单位校验、并行口径、`render_pdf` 签名）
 
+## S5 · 复评整改（PR #2 复评）
+
+- [x] Required：币种口径统一——读取 `config/materials.json` / `config/labor_rates.json` 的 `currency`，币种下沉到计价层，`build_quote` 统一回写 `material.currency` / `labor[].currency` / `formula`；补非 CNY 一致性用例（`tests/test_costing.py`、`tests/test_labor.py`、`tests/test_quote.py`、`tests/test_policy.py`）
+- [x] Optional：圆参与嵌套奇偶判定，内孔内圆计为材料岛、不再重复扣减（`tests/test_features.py`）
+- [x] Optional：净面积为 0 的告警区分板材/型材口径（板材按净面积、型材按切割长度不受影响）
+- [x] Optional：PDF 备注渲染 `notes_en` 英文版，动态中文备注不再降级为成片 `?`（`tests/test_pdf.py`）
+
 ## 收尾
 
 - [x] 自审查（5 轴 + 开源前置增量检查）

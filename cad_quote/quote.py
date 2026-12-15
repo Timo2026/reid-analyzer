@@ -26,6 +26,26 @@ DEFAULT_NOTES: tuple[str, ...] = (
     "PDF 采用内置 Helvetica 字体，正文为英文标签与数值；中文完整口径以 Markdown 版本为准。",
 )
 
+DEFAULT_NOTES_EN: tuple[str, ...] = (
+    "Net material area = outer profile area (inner/outer split by nesting parity) - hole area "
+    "(circles + inner closed contours); a zero net area is reported as a warning. Block "
+    "references (INSERT) may make the usage estimate too low.",
+    "Unit prices and labor norms come from placeholder values in config/*.json and are not "
+    "commercial figures; each cost row's provenance points at the exact config key for traceability.",
+    "The PDF uses the built-in Helvetica font, so its body is English labels plus numbers; see "
+    "the Markdown quote for the full localized notes.",
+)
+
+
+def _align_row_currency(row: dict[str, Any], currency: str) -> None:
+    """把成本行的币种与公式文案统一回写为报价币种（同一报价单不允许混币种）。"""
+    previous = row.get("currency")
+    if previous and previous != currency:
+        formula = row.get("formula")
+        if isinstance(formula, str):
+            row["formula"] = formula.replace(previous, currency)
+    row["currency"] = currency
+
 
 def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -68,6 +88,14 @@ def build_quote(
     tax = subtotal * tax_rate
     total = subtotal + tax
 
+    material_row = dict(material)
+    labor_rows = [dict(line) for line in labor]
+    # 报价层统一回写行币种：totals.currency 是整张报价单的唯一币种口径，
+    # 材料行 / 工时行与公式文案都必须与之一致，避免同一报价单混用 CNY/USD 等。
+    _align_row_currency(material_row, currency)
+    for line in labor_rows:
+        _align_row_currency(line, currency)
+
     notes = list(DEFAULT_NOTES)
     notes.extend(features.warnings)
     notes.extend(extra_notes or [])
@@ -76,8 +104,8 @@ def build_quote(
         "schema": QUOTE_SCHEMA,
         "source": dict(source),
         "features": features.as_dict(),
-        "material": dict(material),
-        "labor": [dict(line) for line in labor],
+        "material": material_row,
+        "labor": labor_rows,
         "totals": {
             "material_cost": material_cost,
             "labor_cost": labor_cost,
@@ -89,6 +117,7 @@ def build_quote(
             "currency": currency,
         },
         "notes": notes,
+        "notes_en": list(DEFAULT_NOTES_EN),
         "generated_at": generated_at or _iso_now(),
     }
 

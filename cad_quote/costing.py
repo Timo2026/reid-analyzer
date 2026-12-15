@@ -35,10 +35,13 @@ class MaterialSpec:
     density_kg_per_m3: float | None = None
     thickness_mm: float | None = None
     linear_density_kg_per_m: float | None = None
+    currency: str = "CNY"
     provenance: str = ""
 
 
-def _build_spec(item: dict[str, Any], context: str, display: str) -> MaterialSpec:
+def _build_spec(
+    item: dict[str, Any], context: str, display: str, currency: str
+) -> MaterialSpec:
     material_id = require_text(item, "id", context)
     form = require_text(item, "form", context)
     if form not in SUPPORTED_FORMS:
@@ -52,6 +55,7 @@ def _build_spec(item: dict[str, Any], context: str, display: str) -> MaterialSpe
         form=form,
         unit_price=unit_price,
         price_unit=price_unit,
+        currency=currency,
         provenance=f"{display}#materials[{material_id}]",
     )
     if form == "plate":
@@ -73,6 +77,7 @@ def load_materials(
 ) -> dict[str, MaterialSpec]:
     """读取材料单价表，返回 ``{id: MaterialSpec}``。"""
     payload, display = load_json(path)
+    currency = str(payload.get("currency") or "CNY").strip() or "CNY"
     items = payload.get("materials")
     if not isinstance(items, list) or not items:
         raise ConfigError(f"{path} 缺少非空的 materials 数组")
@@ -80,7 +85,7 @@ def load_materials(
     for position, item in enumerate(items):
         if not isinstance(item, dict):
             raise ConfigError(f"materials[{position}] 必须是 JSON 对象")
-        spec = _build_spec(item, f"materials[{position}]", display)
+        spec = _build_spec(item, f"materials[{position}]", display, currency)
         if spec.id in materials:
             raise ConfigError(f"材料 id 重复: {spec.id}")
         materials[spec.id] = spec
@@ -102,11 +107,13 @@ def compute_material_cost(
     *,
     scrap_rate: float | None = None,
     policy: QuotePolicy | None = None,
+    currency: str | None = None,
 ) -> dict[str, Any]:
     """按材料口径计算一条可追溯的材料成本行。
 
     ``scrap_rate`` 缺省（``None``）时取报价级配置（默认 ``config/quote_policy.json``），
-    代码内不保留损耗率默认数值。
+    代码内不保留损耗率默认数值。``currency`` 缺省时取报价级配置币种，再回落
+    ``config/materials.json#currency``；行 ``currency`` 与公式文案统一使用该币种。
     """
     if scrap_rate is None:
         resolved = policy if policy is not None else load_policy()
@@ -118,6 +125,10 @@ def compute_material_cost(
         scrap_rate_provenance = "调用方入参 scrap_rate"
     if scrap_rate < 0:
         raise ValueError(f"损耗率（scrap_rate）不得为负数，实际 {scrap_rate}")
+    if currency is None:
+        currency = policy.currency if policy is not None else spec.currency
+    if not currency:
+        raise ValueError("currency 不能为空")
 
     if spec.form == "plate":
         if not spec.density_kg_per_m3 or not spec.thickness_mm:
@@ -152,8 +163,8 @@ def compute_material_cost(
 
     amount = usage * spec.unit_price
     formula += (
-        f"；材料成本 = {_format_kg(usage)} kg × {spec.unit_price:.2f} CNY/{spec.price_unit} "
-        f"= {amount:.2f} CNY"
+        f"；材料成本 = {_format_kg(usage)} kg × {spec.unit_price:.2f} {currency}/{spec.price_unit} "
+        f"= {amount:.2f} {currency}"
     )
 
     return {
@@ -169,7 +180,7 @@ def compute_material_cost(
         "unit_price": spec.unit_price,
         "price_unit": spec.price_unit,
         "amount": amount,
-        "currency": "CNY",
+        "currency": currency,
         "formula": formula,
         "provenance": f"{spec.provenance}.unit_price",
     }

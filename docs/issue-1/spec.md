@@ -57,7 +57,7 @@
 ### 3.5 报价单
 
 - 结构化 JSON（`schema: cad_quote/v1`）：特征摘要、材料成本、工时、小计 / 税额 / 总价
-- 税率与币种缺省取报价级配置 `config/quote_policy.json`（`tax_rate` / `currency`），出处写入 `totals.tax_rate_provenance`
+- 税率与币种缺省取报价级配置 `config/quote_policy.json`（`tax_rate` / `currency`），出处写入 `totals.tax_rate_provenance`；`totals.currency` 是整张报价单唯一币种口径，`material.currency`、`labor[].currency` 与各 `formula` 文案必须与之一致（`config/materials.json` / `config/labor_rates.json` 的 `currency` 亦被读取）
 - Markdown 版本（中文完整口径，供人读与评审）
 - PDF 版本（A4；内置 Helvetica 字体，正文标签为英文、数值与物料编码为准；中文模板待 Issue 待确认项 3 回复后替换）
 

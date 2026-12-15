@@ -29,12 +29,14 @@ class ProcessSpec:
     unit: str
     norm_hours_per_unit: float
     hourly_rate: float
+    currency: str = "CNY"
     provenance: str = ""
 
 
 def load_processes(path: str | Path) -> list[ProcessSpec]:
     """读取工时定额表，返回按配置顺序排列的工序列表。"""
     payload, display = load_json(path)
+    currency = str(payload.get("currency") or "CNY").strip() or "CNY"
     items = payload.get("processes")
     if not isinstance(items, list) or not items:
         raise ConfigError(f"{path} 缺少非空的 processes 数组")
@@ -64,6 +66,7 @@ def load_processes(path: str | Path) -> list[ProcessSpec]:
                     item, "norm_hours_per_unit", context, minimum=0.0
                 ),
                 hourly_rate=require_number(item, "hourly_rate", context, minimum=0.0),
+                currency=currency,
                 provenance=f"{display}#processes[{process_id}]",
             )
         )
@@ -83,10 +86,19 @@ def compute_labor_cost(
     processes: Sequence[ProcessSpec],
     *,
     part_count: float = 1.0,
+    currency: str | None = None,
 ) -> list[dict[str, Any]]:
-    """按工序顺序计算工时行（每行含工程量、定额、工时、金额、公式与出处）。"""
+    """按工序顺序计算工时行（每行含工程量、定额、工时、金额、公式与出处）。
+
+    ``currency`` 缺省时取工时配置顶层 ``currency``（``config/labor_rates.json#currency``），
+    行 ``currency`` 与公式文案统一使用该币种。
+    """
     if part_count < 0:
         raise ValueError(f"件数（part_count）不得为负数，实际 {part_count}")
+    if currency is None:
+        currency = processes[0].currency if processes else "CNY"
+    if not currency:
+        raise ValueError("currency 不能为空")
 
     lines: list[dict[str, Any]] = []
     for spec in processes:
@@ -96,7 +108,7 @@ def compute_labor_cost(
         formula = (
             f"工程量 {quantity:.6f} {quantity_unit} × 定额 {spec.norm_hours_per_unit:.4f} h/"
             f"{quantity_unit} = {hours:.6f} h；工时成本 = {hours:.6f} h × "
-            f"{spec.hourly_rate:.2f} CNY/h = {amount:.2f} CNY"
+            f"{spec.hourly_rate:.2f} {currency}/h = {amount:.2f} {currency}"
         )
         lines.append(
             {
@@ -109,7 +121,7 @@ def compute_labor_cost(
                 "hours": hours,
                 "hourly_rate": spec.hourly_rate,
                 "amount": amount,
-                "currency": "CNY",
+                "currency": currency,
                 "formula": formula,
                 "provenance": f"{spec.provenance}.norm_hours_per_unit",
             }

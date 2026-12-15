@@ -15,6 +15,12 @@ A4_WIDTH = 595.28
 A4_HEIGHT = 841.89
 
 
+def _drop_non_ascii(text: str) -> str:
+    """丢弃非 ASCII 字符并压缩空白，保留可读的英文/数值片段。"""
+    kept = "".join(char if 32 <= ord(char) <= 126 else " " for char in text)
+    return " ".join(kept.split())
+
+
 def _sanitize(text: str) -> str:
     """把任意文本压成可写进 PDF 字面量的 ASCII。"""
     out: list[str] = []
@@ -229,7 +235,22 @@ def render_pdf(quote: dict[str, Any], path: str | Path) -> Path:
     pdf.add("")
 
     pdf.add("NOTES", bold=True)
-    for note in quote.get("notes", []):
+    notes_en = quote.get("notes_en") or []
+    for note in notes_en:
         pdf.add(f"  - {note}")
+    # 其余备注（动态告警 / 调用方补充）在 PDF 中只保留可读的 ASCII 片段，
+    # 非 ASCII 内容统一汇总为一行指向 Markdown，避免正文出现成片的「?」。
+    omitted = 0
+    for note in quote.get("notes", [])[len(notes_en):]:
+        fragment = _drop_non_ascii(str(note))
+        if sum(char.isalpha() for char in fragment) >= 2:
+            pdf.add(f"  - {fragment}")
+        else:
+            omitted += 1
+    if omitted:
+        pdf.add(
+            f"  - {omitted} localized note(s) omitted from the PDF; "
+            "see the Markdown quote for the full text."
+        )
 
     return pdf.save(path)

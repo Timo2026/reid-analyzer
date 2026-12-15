@@ -83,6 +83,7 @@ class InlineStageExecutor:
         material_id: str | None = None,
         scrap_rate: float | None = None,
         part_count: float | None = None,
+        currency: str | None = None,
         materials: dict[str, MaterialSpec] | None = None,
         processes=None,
         policy: QuotePolicy | None = None,
@@ -101,6 +102,8 @@ class InlineStageExecutor:
         self._explicit_scrap_rate = scrap_rate
         self.scrap_rate = resolved.scrap_rate if scrap_rate is None else scrap_rate
         self.part_count = resolved.part_count if part_count is None else part_count
+        # 报价单唯一币种口径：显式入参优先，否则取报价级配置；透传到计价层写行与公式
+        self.currency = resolved.currency if currency is None else currency
         self.policy = resolved
         self._materials = materials
         self._processes = processes
@@ -133,20 +136,29 @@ class InlineStageExecutor:
             spec = resolve_material(self._materials_map(), material_id)
             payload_rate = payload.get("scrap_rate")
             if payload_rate is not None:
-                line = compute_material_cost(features, spec, scrap_rate=float(payload_rate))
+                line = compute_material_cost(
+                    features, spec, scrap_rate=float(payload_rate), currency=self.currency
+                )
             elif self._explicit_scrap_rate is not None:
                 line = compute_material_cost(
-                    features, spec, scrap_rate=float(self._explicit_scrap_rate)
+                    features,
+                    spec,
+                    scrap_rate=float(self._explicit_scrap_rate),
+                    currency=self.currency,
                 )
             else:
-                line = compute_material_cost(features, spec, policy=self.policy)
+                line = compute_material_cost(
+                    features, spec, policy=self.policy, currency=self.currency
+                )
             return {"line": line}
 
         if stage == "labor":
             features = FeatureSummary.from_dict(payload["features"])
             payload_part_count = payload.get("part_count")
             part_count = self.part_count if payload_part_count is None else float(payload_part_count)
-            lines = compute_labor_cost(features, self._process_list(), part_count=part_count)
+            lines = compute_labor_cost(
+                features, self._process_list(), part_count=part_count, currency=self.currency
+            )
             return {"lines": lines}
 
         raise ValueError(f"未知阶段: {stage}（支持 features / material_cost / labor）")
@@ -228,6 +240,7 @@ def process_file(
         material_id=material_id,
         scrap_rate=scrap_rate,
         part_count=part_count,
+        currency=currency,
         materials=materials,
         processes=processes,
         policy=policy,
@@ -297,6 +310,7 @@ def run_batch(
         material_id=material_id,
         scrap_rate=scrap_rate,
         part_count=part_count,
+        currency=currency,
         materials=materials_map,
         processes=process_list,
         policy=resolved_policy,

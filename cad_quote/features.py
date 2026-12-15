@@ -157,6 +157,37 @@ def _entity_bbox_points(entity: Entity) -> list[tuple[float, float]]:
     return []
 
 
+def _circle_polygon(entity: Entity, samples: int = 64) -> list[tuple[float, float]]:
+    """把圆采样成多边形点集，供嵌套包含判定使用。"""
+    cx, cy = entity.attrs["center"]
+    radius = entity.attrs["radius_mm"]
+    return [
+        (cx + radius * math.cos(2.0 * math.pi * step / samples),
+         cy + radius * math.sin(2.0 * math.pi * step / samples))
+        for step in range(samples)
+    ]
+
+
+def _circle_is_material_island(
+    entity: Entity, contours: list[tuple[int, list[tuple[float, float]], float]]
+) -> bool:
+    """判断圆是否为「内孔内的材料岛」。
+
+    圆仍按孔洞处理，除非它被**偶数个（且至少一个）**闭合轮廓包含：例如
+    「外轮廓 + 内孔轮廓 + 圆孔」中的圆位于内孔之内，按奇偶规则应是材料岛，
+    不得再从孔洞面积里重复扣减。
+    """
+    if not contours:
+        return False
+    circle_points = _circle_polygon(entity)
+    containing = sum(
+        1
+        for _index, points, _area in contours
+        if _polygon_contains(points, circle_points)
+    )
+    return containing >= 2 and containing % 2 == 0
+
+
 def _polygon_bbox(points: list[tuple[float, float]]) -> tuple[float, float, float, float]:
     xs = [point[0] for point in points]
     ys = [point[1] for point in points]
@@ -309,6 +340,12 @@ def extract_features(doc: DxfDocument) -> FeatureSummary:
 
     contours = _closed_contours(doc.entities)
     roles = _classify_closed_contours(contours)
+    island_circle_indexes: set[int] = set()
+    if contours:
+        for entity in doc.entities:
+            if entity.type == "CIRCLE" and _circle_is_material_island(entity, contours):
+                island_circle_indexes.add(entity.index)
+                roles[entity.index] = CONTOUR_ROLE_OUTER
     if roles:
         features = [
             replace(feature, contour_role=roles[feature.index])
@@ -327,13 +364,24 @@ def extract_features(doc: DxfDocument) -> FeatureSummary:
         for entity_index, _points, area in contours
         if roles.get(entity_index) == CONTOUR_ROLE_OUTER
     )
+    # 内孔内的圆按奇偶规则是材料岛：计入材料面积，不再从孔洞面积重复扣减
+    island_circle_area = sum(
+        feature.area_mm2
+        for feature in features
+        if feature.type == "CIRCLE" and feature.index in island_circle_indexes
+    )
+    closed_area += island_circle_area
     inner_contour_area = sum(
         area
         for entity_index, _points, area in contours
         if roles.get(entity_index) == CONTOUR_ROLE_INNER
     )
     hole_area = (
-        sum(feature.area_mm2 for feature in features if feature.type == "CIRCLE")
+        sum(
+            feature.area_mm2
+            for feature in features
+            if feature.type == "CIRCLE" and feature.index not in island_circle_indexes
+        )
         + inner_contour_area
     )
 
@@ -370,11 +418,12 @@ def _zero_net_area_warning(closed_area: float, hole_area: float) -> str:
         return (
             "净材料面积为 0：未检出闭合外轮廓（闭合 LWPOLYLINE/POLYLINE）——"
             f"外轮廓面积 0.000 mm²、孔洞面积 {hole_area:.3f} mm²；"
-            "板材用量与材料成本将按 0 计。请核对图纸外轮廓是否以 LINE 绘制、"
+            "板材按净面积计的用量与材料成本将为 0；型材按切割长度计量，不受净面积影响。"
+            "请核对图纸外轮廓是否以 LINE 绘制、"
             "是否含未展开块引用（INSERT），或单位为 mm 之外的原始单位"
         )
     return (
         f"净材料面积为 0：孔洞面积 {hole_area:.3f} mm² ≥ 外轮廓面积 {closed_area:.3f} mm²，"
-        "已按 0 计（材料用量与材料成本将为 0）。请核对内孔/圆是否重复计数、"
-        "外轮廓是否缺失闭合段"
+        "板材按净面积计的用量与材料成本已按 0 计；型材按切割长度计量，不受净面积影响。"
+        "请核对内孔/圆是否重复计数、外轮廓是否缺失闭合段"
     )
