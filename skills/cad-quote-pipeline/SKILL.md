@@ -20,8 +20,9 @@ description: DXF 图纸自动解析与报价流水线。输入 ASCII DXF，自�
 ## 使用
 
 ```bash
-# 1) 只看特征（核对图纸，不产生报价）
-python3 -m cad_quote.cli analyze --input examples/sample_plate.dxf
+# 1) 只看特征（核对图纸，不产生报价）；出参统一为 {"files": [...], "errors": []}，
+#    单文件与批量、成功与失败同形状，调用方无需分支（有失败时退出码非 0）
+python3 -m cad_quote.cli analyze --input examples/sample_plate.dxf --out features.json
 
 # 2) 单个图纸出报价单（JSON + Markdown + PDF）
 python3 -m cad_quote.cli quote \
@@ -84,13 +85,14 @@ run_batch(["a.dxf", "b.dxf"], material_id="Q235B-3.0", stage_executor=HermesExec
 
 ## 已知限制
 
-1. **只支持 ASCII DXF**：二进制 DXF 明确报错（提示另存为 ASCII）。
+1. **只支持 ASCII DXF**：二进制 DXF 明确报错（提示另存为 ASCII）。编码探测顺序为 UTF-8 → `$DWGCODEPAGE` 声明的码页（ANSI_936/1252/…）→ GBK → cp1252；非 UTF-8 解码一律记 `encoding_non_utf8` 告警，三种都失败才报错（不再静默按 GBK 吃掉 cp1252 字节）。
 2. **块引用（INSERT）不展开**：计入报价单 `notes` 告警，材料用量可能偏低。
 3. **bulge 多段线圆弧段**按弦长近似，计 warning（`42` 组码按浮点判定非零，`0.00` 不会误报）。
 4. **ARC 起止角相同**视为退化圆弧（弧长 0）并告警，不按 360° 整圆计算。
 5. **净材料面积为 0** 时会告警但仍按 0 出单（材料成本 0）；此时应先核对图纸，而不是直接采信报价。
 6. **PDF 仅内置 Helvetica**（无中文字形）：PDF 正文为英文标签 + 数值 + 物料编码，中文完整口径以 Markdown 报价单为准。
-7. `cad-operations-skill` 与 `hermes` 的真实实现尚未接入（Issue #1 待确认项），本仓提供可替换的解析入口与 `StageExecutor` 协议。
+7. **PDF 备注按语义分区**：`notes_en` 逐条渲染（含告警英文模板），只有中文的 `notes_localized` 只汇总一行指向 Markdown。
+8. `cad-operations-skill` 与 `hermes` 的真实实现尚未接入（Issue #1 待确认项），本仓提供可替换的解析入口与 `StageExecutor` 协议。
 
 ## 测试
 

@@ -77,7 +77,7 @@ class StageExecutor(Protocol):
 - 批量：`ThreadPoolExecutor`（`max_workers` 可配），**并行粒度为文件级**——先一轮并发跑全部文件的 `features`，再一轮并发跑各文件的 `material_cost` → `labor`；**单文件内的三个阶段顺序执行**（非并发）
 - 线程安全契约：`run_stage` 会被线程池并发调用（同一 executor 实例同时服务多个文件），实现方必须无共享可变状态或自带锁，不得依赖调用顺序或实例内累积状态（协议 docstring 已声明）
 - 接入 hermes：实现同协议并通过 `run_batch(..., stage_executor=...)` 注入；payload/返回 schema 见 `cad_quote/orchestrator.py` 模块 docstring
-- 失败隔离：单文件失败不影响其余文件，失败信息进入结果集 `errors`，CLI 退出码非 0；`analyze` 子命令同口径按文件隔离（成功项进 `files`、失败项进 `errors`）
+- 失败隔离：单文件失败不影响其余文件，失败信息进入结果集 `errors`，CLI 退出码非 0；`analyze` 子命令同口径按文件隔离，且**输出恒为 `{files, errors}` 单一信封**（单文件成功也走 `files[0]`，不再有两态）
 
 ### 2.6 PDF 生成（零依赖）
 
